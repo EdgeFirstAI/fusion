@@ -56,15 +56,15 @@ INFO_TOPIC="camera/info"
 # ---------------------------------------------------------------------------
 
 # Radar fusion output topic. Only active when RADAR_PCD_TOPIC is set.
-# Publishes radar points annotated with vision_class and instance_id
-# (plus track_id when tracking is detected). Late-fusion layout is
-# 16 bytes/point (20 with tracking). Set to "" to disable publishing.
+# Publishes radar points annotated with vision_class, instance_id and
+# track_id (0 = untracked). Late-fusion layout is a fixed 20 bytes/point.
+# Set to "" to disable publishing.
 RADAR_OUTPUT_TOPIC="fusion/radar"
 
 # LiDAR fusion output topic. Only active when LIDAR_PCD_TOPIC is set.
-# Publishes LiDAR points annotated with vision_class and instance_id
-# (plus track_id when tracking is detected). Late-fusion layout is
-# 16 bytes/point (20 with tracking). Set to "" to disable publishing.
+# Publishes LiDAR points annotated with vision_class, instance_id and
+# track_id (0 = untracked). Late-fusion layout is a fixed 20 bytes/point.
+# Set to "" to disable publishing.
 LIDAR_OUTPUT_TOPIC="fusion/lidar"
 
 # 3D bounding box output topic. Declared only when BBOX3D_SRC names a
