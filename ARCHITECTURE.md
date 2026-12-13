@@ -376,14 +376,14 @@ All messages use **ROS2 CDR (Common Data Representation)** serialization.
 
 ### Enriched Point Cloud Fields
 
-The fusion output adds classification fields to input point clouds:
+The fusion output adds classification fields to input point clouds. Each output cloud has the source cloud's stamp and frame, the same number of points in the same order, and `height` 1, so the class of source point `i` is output point `i`. When fusion falls behind it processes the newest source cloud and skips the others, so some source clouds have no output. The layout is the same for every message:
 
 | Field | Type | Description |
 |-------|------|-------------|
 | `x`, `y`, `z` | FLOAT32 | 3D coordinates (unchanged from source, in the original sensor frame) |
-| `vision_class` | UINT16 | Class from vision model projection |
+| `vision_class` | UINT16 | Index of the class in the model labels, 255 = no class |
 | `instance_id` | UINT16 | Instance identifier (0 = no instance) |
-| `track_id` | UINT32 | Track hash (only present when tracking detected, 0 = untracked) |
+| `track_id` | UINT32 | Track hash (0 = untracked) |
 
 > **Note:** When a fusion model is configured (early/mid fusion), the output uses a different layout with fusion_class(u8), vision_class(u8), and instance_id(u16).
 

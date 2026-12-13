@@ -191,24 +191,10 @@ fn classes_fields() -> [PointFieldView<'static>; 6] {
 }
 
 /// Late-fusion point layout: x(f32) y(f32) z(f32) vision_class(u16)
-/// instance_id(u16) = 16 bytes/point
-const LATE_FUSION_POINT_STEP: u32 = 16;
+/// instance_id(u16) track_id(u32) = 20 bytes/point
+const LATE_FUSION_POINT_STEP: u32 = 20;
 
-/// Late-fusion point layout with tracking: x(f32) y(f32) z(f32)
-/// vision_class(u16) instance_id(u16) track_id(u32) = 20 bytes/point
-const LATE_FUSION_TRACKED_POINT_STEP: u32 = 20;
-
-fn late_fusion_fields() -> [PointFieldView<'static>; 5] {
-    [
-        pf("x", 0, point_field::FLOAT32),
-        pf("y", 4, point_field::FLOAT32),
-        pf("z", 8, point_field::FLOAT32),
-        pf(VISION_CLASS, 12, point_field::UINT16),
-        pf(INSTANCE_ID, 14, point_field::UINT16),
-    ]
-}
-
-fn late_fusion_tracked_fields() -> [PointFieldView<'static>; 6] {
+fn late_fusion_fields() -> [PointFieldView<'static>; 6] {
     [
         pf("x", 0, point_field::FLOAT32),
         pf("y", 4, point_field::FLOAT32),
@@ -219,24 +205,13 @@ fn late_fusion_tracked_fields() -> [PointFieldView<'static>; 6] {
     ]
 }
 
-/// Serialize late-fusion output: x y z vision_class(u16) instance_id(u16).
-/// When `tracking` is true, appends track_id(u32) for 20 bytes/point.
+/// Serialize late-fusion output: x y z vision_class(u16) instance_id(u16)
+/// track_id(u32), 20 bytes/point. `track_id` is 0 for untracked points.
 /// Used when no fusion model is active (no fusion_class field).
 #[instrument(skip_all)]
-pub fn serialize_late_fusion(
-    frame: &FusionFrame,
-    header: &CloudHeader,
-    tracking: bool,
-) -> PointCloud2<Vec<u8>> {
+pub fn serialize_late_fusion(frame: &FusionFrame, header: &CloudHeader) -> PointCloud2<Vec<u8>> {
     let n = frame.len;
-    let tracked_fields = late_fusion_tracked_fields();
-    let untracked_fields = late_fusion_fields();
-    let (point_step, fields): (u32, &[PointFieldView]) = if tracking {
-        (LATE_FUSION_TRACKED_POINT_STEP, &tracked_fields)
-    } else {
-        (LATE_FUSION_POINT_STEP, &untracked_fields)
-    };
-    let step = point_step as usize;
+    let step = LATE_FUSION_POINT_STEP as usize;
     let mut data = vec![0u8; n * step];
 
     for i in 0..n {
@@ -246,12 +221,16 @@ pub fn serialize_late_fusion(
         data[base + 8..base + 12].copy_from_slice(&frame.z[i].to_le_bytes());
         data[base + 12..base + 14].copy_from_slice(&(frame.vision_class[i] as u16).to_le_bytes());
         data[base + 14..base + 16].copy_from_slice(&frame.instance_id[i].to_le_bytes());
-        if tracking {
-            data[base + 16..base + 20].copy_from_slice(&frame.track_id[i].to_le_bytes());
-        }
+        data[base + 16..base + 20].copy_from_slice(&frame.track_id[i].to_le_bytes());
     }
 
-    build_pcd(header, n as u32, fields, point_step, &data)
+    build_pcd(
+        header,
+        n as u32,
+        &late_fusion_fields(),
+        LATE_FUSION_POINT_STEP,
+        &data,
+    )
 }
 
 /// Serialize xyzc (16 bytes/point) for fusion/classes.
@@ -442,44 +421,11 @@ mod tests {
         frame.z = vec![3.5, 6.0];
         frame.vision_class = vec![5, 200];
         frame.instance_id = vec![100, 99];
-        frame.len = 2;
-
-        let header = test_header();
-        let pcd = serialize_late_fusion(&frame, &header, false);
-        let data = pcd.data();
-        let fields = pcd.fields();
-
-        assert_eq!(pcd.point_step(), 16);
-        assert_eq!(pcd.width(), 2);
-        assert_eq!(data.len(), 32);
-        assert_eq!(fields.len(), 5);
-        assert_eq!(fields[3].name, "vision_class");
-        assert_eq!(fields[3].datatype, point_field::UINT16);
-
-        // Point 0
-        assert_eq!(f32::from_le_bytes(data[0..4].try_into().unwrap()), 1.5);
-        assert_eq!(u16::from_le_bytes(data[12..14].try_into().unwrap()), 5);
-        assert_eq!(u16::from_le_bytes(data[14..16].try_into().unwrap()), 100);
-
-        // Point 1
-        assert_eq!(f32::from_le_bytes(data[16..20].try_into().unwrap()), 4.0);
-        assert_eq!(u16::from_le_bytes(data[28..30].try_into().unwrap()), 200);
-        assert_eq!(u16::from_le_bytes(data[30..32].try_into().unwrap()), 99);
-    }
-
-    #[test]
-    fn serialize_late_fusion_tracked_roundtrip() {
-        let mut frame = FusionFrame::new(2);
-        frame.x = vec![1.5, 4.0];
-        frame.y = vec![2.5, 5.0];
-        frame.z = vec![3.5, 6.0];
-        frame.vision_class = vec![5, 200];
-        frame.instance_id = vec![100, 99];
         frame.track_id = vec![0xDEAD_BEEF, 42];
         frame.len = 2;
 
         let header = test_header();
-        let pcd = serialize_late_fusion(&frame, &header, true);
+        let pcd = serialize_late_fusion(&frame, &header);
         let data = pcd.data();
         let fields = pcd.fields();
 
@@ -487,6 +433,8 @@ mod tests {
         assert_eq!(pcd.width(), 2);
         assert_eq!(data.len(), 40);
         assert_eq!(fields.len(), 6);
+        assert_eq!(fields[3].name, "vision_class");
+        assert_eq!(fields[3].datatype, point_field::UINT16);
         assert_eq!(fields[5].name, "track_id");
         assert_eq!(fields[5].datatype, point_field::UINT32);
         assert_eq!(fields[5].offset, 16);
@@ -505,6 +453,42 @@ mod tests {
         assert_eq!(u16::from_le_bytes(data[32..34].try_into().unwrap()), 200);
         assert_eq!(u16::from_le_bytes(data[34..36].try_into().unwrap()), 99);
         assert_eq!(u32::from_le_bytes(data[36..40].try_into().unwrap()), 42);
+    }
+
+    #[test]
+    fn serialize_late_fusion_layout_is_independent_of_tracks() {
+        let header = test_header();
+        let mut untracked = FusionFrame::new(3);
+        untracked.x = vec![1.0, 2.0, 3.0];
+        untracked.y = vec![0.0; 3];
+        untracked.z = vec![0.0; 3];
+        untracked.len = 3;
+        let mut tracked = FusionFrame::new(3);
+        tracked.x = untracked.x.clone();
+        tracked.y = untracked.y.clone();
+        tracked.z = untracked.z.clone();
+        tracked.track_id = vec![0, 7, 0];
+        tracked.len = 3;
+
+        let a = serialize_late_fusion(&untracked, &header);
+        let b = serialize_late_fusion(&tracked, &header);
+
+        assert_eq!(a.point_step(), b.point_step());
+        let layout = |p: &PointCloud2<Vec<u8>>| {
+            p.fields()
+                .iter()
+                .map(|f| (f.name.to_string(), f.offset, f.datatype, f.count))
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(layout(&a), layout(&b));
+        let data = a.data();
+        for i in 0..3 {
+            let off = i * 20 + 16;
+            assert_eq!(
+                u32::from_le_bytes(data[off..off + 4].try_into().unwrap()),
+                0
+            );
+        }
     }
 
     #[test]
