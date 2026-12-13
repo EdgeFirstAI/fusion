@@ -119,17 +119,53 @@ fn read_u32(data: &[u8], offset: usize, big_endian: bool) -> u32 {
 /// Points are read in row-major order, so frame point `i` is source point
 /// `row * width + col`. Rows start every `row_step` bytes; a `row_step`
 /// smaller than `width * point_step` is treated as `width * point_step`.
+///
+/// # Errors
+///
+/// Returns an error when `point_step` is smaller than a field it must hold,
+/// or when `data` is shorter than `height` rows of `width` points.
 #[instrument(skip_all)]
-pub fn parse_pcd<B: AsRef<[u8]>>(pcd: &PointCloud2<B>) -> FusionFrame {
+pub fn parse_pcd<B: AsRef<[u8]>>(pcd: &PointCloud2<B>) -> Result<FusionFrame, String> {
     let fields = pcd.fields();
     let offsets = resolve_offsets(&fields);
     let stride = pcd.point_step() as usize;
     let width = pcd.width() as usize;
-    let row_step = (pcd.row_step() as usize).max(width * stride);
-    let n = pcd.height() as usize * width;
+    let height = pcd.height() as usize;
     let data = pcd.data();
     let be = pcd.is_bigendian();
     let has_cid = offsets.cluster_id.is_some();
+
+    let field_end = [offsets.x, offsets.y, offsets.z]
+        .into_iter()
+        .chain(offsets.cluster_id)
+        .max()
+        .unwrap_or(0)
+        + 4;
+    let n = width
+        .checked_mul(height)
+        .ok_or("point cloud width x height overflows")?;
+    if n > 0 && stride < field_end {
+        return Err(format!(
+            "point cloud point_step {stride} is smaller than its fields ({field_end} bytes)"
+        ));
+    }
+    let row_len = width
+        .checked_mul(stride)
+        .ok_or("point cloud row length overflows")?;
+    let row_step = (pcd.row_step() as usize).max(row_len);
+    let needed = match height.checked_sub(1) {
+        Some(rows) if n > 0 => rows
+            .checked_mul(row_step)
+            .and_then(|v| v.checked_add(row_len))
+            .ok_or("point cloud size overflows")?,
+        _ => 0,
+    };
+    if needed > data.len() {
+        return Err(format!(
+            "point cloud {height}x{width} needs {needed} bytes, data has {}",
+            data.len()
+        ));
+    }
 
     let mut frame = FusionFrame::new(n);
     if has_cid {
@@ -146,7 +182,7 @@ pub fn parse_pcd<B: AsRef<[u8]>>(pcd: &PointCloud2<B>) -> FusionFrame {
         }
     }
     frame.len = n;
-    frame
+    Ok(frame)
 }
 
 fn pf(name: &'static str, offset: u32, datatype: u8) -> PointFieldView<'static> {
@@ -393,7 +429,7 @@ mod tests {
             .expect("valid PointCloud2");
         let pcd = PointCloud2::from_cdr(built.into_cdr()).expect("PointCloud2 roundtrip");
 
-        let frame = parse_pcd(&pcd);
+        let frame = parse_pcd(&pcd).expect("valid point cloud");
 
         assert_eq!(frame.len, 4);
         assert_eq!(frame.x, vec![0.0, 1.0, 2.0, 3.0]);
@@ -402,9 +438,72 @@ mod tests {
     }
 
     #[test]
+    fn parse_pcd_rejects_short_data() {
+        let mut pcd = make_input_pcd(&[(1.0, 2.0, 3.0), (4.0, 5.0, 6.0)], None);
+        let header = test_header();
+        let short = pcd.data()[..20].to_vec();
+        let built = build_pcd(
+            &header,
+            2,
+            &[
+                pf("x", 0, point_field::FLOAT32),
+                pf("y", 4, point_field::FLOAT32),
+                pf("z", 8, point_field::FLOAT32),
+            ],
+            12,
+            &short,
+        );
+        pcd = PointCloud2::from_cdr(built.into_cdr()).expect("PointCloud2 roundtrip");
+        assert!(parse_pcd(&pcd).is_err());
+    }
+
+    #[test]
+    fn parse_pcd_rejects_oversized_row_step() {
+        let header = test_header();
+        let data = vec![0u8; 48];
+        let built = PointCloud2::builder()
+            .stamp(header.stamp)
+            .frame_id(header.frame_id.as_str())
+            .height(2)
+            .width(2)
+            .fields(&[
+                pf("x", 0, point_field::FLOAT32),
+                pf("y", 4, point_field::FLOAT32),
+                pf("z", 8, point_field::FLOAT32),
+            ])
+            .is_bigendian(false)
+            .point_step(12)
+            .row_step(u32::MAX)
+            .data(&data)
+            .is_dense(true)
+            .build()
+            .expect("valid PointCloud2");
+        let pcd = PointCloud2::from_cdr(built.into_cdr()).expect("PointCloud2 roundtrip");
+        assert!(parse_pcd(&pcd).is_err());
+    }
+
+    #[test]
+    fn parse_pcd_rejects_point_step_smaller_than_fields() {
+        let header = test_header();
+        let built = build_pcd(
+            &header,
+            2,
+            &[
+                pf("x", 0, point_field::FLOAT32),
+                pf("y", 4, point_field::FLOAT32),
+                pf("z", 8, point_field::FLOAT32),
+            ],
+            8,
+            &[0u8; 64],
+        );
+        let pcd = PointCloud2::from_cdr(built.into_cdr()).expect("PointCloud2 roundtrip");
+        assert!(parse_pcd(&pcd).is_err());
+    }
+
+    #[test]
     fn parse_pcd_xyz_only() {
         let pcd = make_input_pcd(&[(1.0, 2.0, 3.0), (4.0, 5.0, 6.0)], None);
-        let frame = parse_pcd(&pcd);
+        let frame = parse_pcd(&pcd).expect("valid point cloud");
         assert_eq!(frame.len, 2);
         assert_eq!(frame.x, vec![1.0, 4.0]);
         assert_eq!(frame.y, vec![2.0, 5.0]);
@@ -415,7 +514,7 @@ mod tests {
     #[test]
     fn parse_pcd_with_cluster_ids() {
         let pcd = make_input_pcd(&[(1.0, 2.0, 3.0), (4.0, 5.0, 6.0)], Some(&[10, 20]));
-        let frame = parse_pcd(&pcd);
+        let frame = parse_pcd(&pcd).expect("valid point cloud");
         assert_eq!(frame.len, 2);
         assert!(frame.has_clusters());
         assert_eq!(frame.cluster_id, vec![10, 20]);

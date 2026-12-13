@@ -19,6 +19,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 - Organized input point clouds with row padding (`row_step` larger than `width * point_step`) are read row by row, so padding bytes are no longer read as points (EDGEAI-3093).
+- Input point clouds whose `data` is shorter than their declared size, or whose `point_step` is smaller than their fields, are skipped with a warning instead of stopping the fusion thread (EDGEAI-3093).
 - Imported CameraFrames keep the producer's row pitch (`TensorPlane.stride`) and plane offsets, and the G2D source surface uses them, so padded rows and offset planes are read correctly. NV12 takes its chroma plane from plane 1 when published, including a chroma plane in its own DMA-BUF (NV12M), and otherwise from after the luma rows as camera 2.x lays it out. Layouts G2D cannot address are rejected (EDGEAI-2197).
 
 ## [1.10.0] - 2026-10-01

@@ -573,7 +573,7 @@ async fn load_data(msg: &Sample, data: &Mutexes) -> Result<LoadedFrame, String> 
             Ok(v) => v,
             Err(e) => return Err(format!("Failed to deserialize PCD: {e:?}")),
         };
-        let frame = parse_pcd(&pcd);
+        let frame = parse_pcd(&pcd)?;
         let header = CloudHeader {
             stamp: pcd.stamp(),
             frame_id: pcd.frame_id().to_string(),
