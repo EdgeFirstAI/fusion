@@ -7,6 +7,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [1.11.0] - 2026-12-13
+
+A fixed late-fusion point layout for consumers that join classes to LiDAR points by index, camera frames under the HAL format names, and dependency security updates.
+
 ### Changed
 - Without a fusion model, `fusion/lidar` and `fusion/radar` always carry the `track_id` field, 20 bytes per point with 0 for untracked points, so the point layout no longer changes when the first tracked detection arrives. The documented output contract states that each output cloud keeps the source stamp, frame, point count and point order (EDGEAI-3093).
 - CameraFrame `Tensor.format` is parsed with HAL's `PixelFormat::from_str_code`, so frames published under the HAL wire names (`rgb8`, `rgba8`, `YUYV`, `NV12`, ...) are accepted. The camera 2.x names `RGB3`, `RGBA` and `RGBX` remain accepted through one documented alias table; `RGBX` is read as `rgba8` (EDGEAI-2197).
