@@ -115,12 +115,18 @@ fn read_u32(data: &[u8], offset: usize, big_endian: bool) -> u32 {
 /// Parse a PointCloud2 message into a FusionFrame using branchless
 /// offset-based gather. Field offsets are resolved once, then each point
 /// is read with a stride loop — no per-field string matching.
+///
+/// Points are read in row-major order, so frame point `i` is source point
+/// `row * width + col`. Rows start every `row_step` bytes; a `row_step`
+/// smaller than `width * point_step` is treated as `width * point_step`.
 #[instrument(skip_all)]
 pub fn parse_pcd<B: AsRef<[u8]>>(pcd: &PointCloud2<B>) -> FusionFrame {
     let fields = pcd.fields();
     let offsets = resolve_offsets(&fields);
     let stride = pcd.point_step() as usize;
-    let n = (pcd.height() * pcd.width()) as usize;
+    let width = pcd.width() as usize;
+    let row_step = (pcd.row_step() as usize).max(width * stride);
+    let n = pcd.height() as usize * width;
     let data = pcd.data();
     let be = pcd.is_bigendian();
     let has_cid = offsets.cluster_id.is_some();
@@ -131,7 +137,7 @@ pub fn parse_pcd<B: AsRef<[u8]>>(pcd: &PointCloud2<B>) -> FusionFrame {
     }
 
     for i in 0..n {
-        let base = i * stride;
+        let base = (i / width) * row_step + (i % width) * stride;
         frame.x.push(read_f32(data, base + offsets.x, be));
         frame.y.push(read_f32(data, base + offsets.y, be));
         frame.z.push(read_f32(data, base + offsets.z, be));
@@ -352,6 +358,47 @@ mod tests {
         let header = test_header();
         let built = build_pcd(&header, n as u32, fields, point_step, &data);
         PointCloud2::from_cdr(built.into_cdr()).expect("PointCloud2 roundtrip")
+    }
+
+    #[test]
+    fn parse_pcd_skips_row_padding() {
+        let (width, height, point_step, row_step) = (2usize, 2usize, 12usize, 36usize);
+        let mut data = vec![0xFFu8; height * row_step];
+        for row in 0..height {
+            for col in 0..width {
+                let base = row * row_step + col * point_step;
+                let v = (row * width + col) as f32;
+                data[base..base + 4].copy_from_slice(&v.to_le_bytes());
+                data[base + 4..base + 8].copy_from_slice(&(v + 0.5).to_le_bytes());
+                data[base + 8..base + 12].copy_from_slice(&(-v).to_le_bytes());
+            }
+        }
+        let header = test_header();
+        let built = PointCloud2::builder()
+            .stamp(header.stamp)
+            .frame_id(header.frame_id.as_str())
+            .height(height as u32)
+            .width(width as u32)
+            .fields(&[
+                pf("x", 0, point_field::FLOAT32),
+                pf("y", 4, point_field::FLOAT32),
+                pf("z", 8, point_field::FLOAT32),
+            ])
+            .is_bigendian(false)
+            .point_step(point_step as u32)
+            .row_step(row_step as u32)
+            .data(&data)
+            .is_dense(true)
+            .build()
+            .expect("valid PointCloud2");
+        let pcd = PointCloud2::from_cdr(built.into_cdr()).expect("PointCloud2 roundtrip");
+
+        let frame = parse_pcd(&pcd);
+
+        assert_eq!(frame.len, 4);
+        assert_eq!(frame.x, vec![0.0, 1.0, 2.0, 3.0]);
+        assert_eq!(frame.y, vec![0.5, 1.5, 2.5, 3.5]);
+        assert_eq!(frame.z, vec![0.0, -1.0, -2.0, -3.0]);
     }
 
     #[test]

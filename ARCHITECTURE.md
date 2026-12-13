@@ -376,7 +376,7 @@ All messages use **ROS2 CDR (Common Data Representation)** serialization.
 
 ### Enriched Point Cloud Fields
 
-The fusion output adds classification fields to input point clouds. Each output cloud has the source cloud's stamp and frame, the same number of points in the same order, and `height` 1, so the class of source point `i` is output point `i`. When fusion falls behind it processes the newest source cloud and skips the others, so some source clouds have no output. The layout is the same for every message:
+The fusion output adds classification fields to input point clouds. Each output cloud has the source cloud's stamp and frame, the same number of points in the same order, and `height` 1, so the class of source point `i` is output point `i`. When fusion falls behind it processes the newest source cloud and skips the others, so some source clouds have no output. Without a fusion model (late fusion), every message uses this layout:
 
 | Field | Type | Description |
 |-------|------|-------------|
@@ -385,7 +385,7 @@ The fusion output adds classification fields to input point clouds. Each output 
 | `instance_id` | UINT16 | Instance identifier (0 = no instance) |
 | `track_id` | UINT32 | Track hash (0 = untracked) |
 
-> **Note:** When a fusion model is configured (early/mid fusion), the output uses a different layout with fusion_class(u8), vision_class(u8), and instance_id(u16).
+> **Note:** When a fusion model is configured (early/mid fusion), every message instead uses a 16-byte layout with fusion_class(u8), vision_class(u8), and instance_id(u16), and no `track_id`.
 
 ---
 
