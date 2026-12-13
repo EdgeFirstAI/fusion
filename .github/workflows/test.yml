@@ -8,7 +8,7 @@
 # - actions/cache@5a3ec84eff668545956fd18022155c47e93e2684 (v4.2.3)
 # - actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f (v6.0.0)
 # - actions/download-artifact@37930b1c2abaa49bbe596cd826c3c89aef350131 (v7.0.0)
-# - dtolnay/rust-toolchain@stable
+# - dtolnay/rust-toolchain@stable (pinned via RUST_VERSION env)
 # - taiki-e/install-action@7e574ed8bb89811282a11aecb3fe1d043bf5bf0e (v2)
 # - SonarSource/sonarqube-scan-action@a31c9398be7ace6bbfaf30c0bd5d415f843d45e9 (master)
 #
@@ -26,6 +26,7 @@ on:
 
 env:
   CARGO_TERM_COLOR: always
+  RUST_VERSION: "1.94.0"
 
 jobs:
   format:
@@ -39,6 +40,7 @@ jobs:
       - name: Install Rust
         uses: dtolnay/rust-toolchain@stable
         with:
+          toolchain: ${{ env.RUST_VERSION }}
           components: rustfmt
 
       - name: Check formatting
@@ -67,6 +69,7 @@ jobs:
       - name: Install Rust
         uses: dtolnay/rust-toolchain@stable
         with:
+          toolchain: ${{ env.RUST_VERSION }}
           components: clippy
 
       # runner.os is "Linux" on both runners, so the platform name has to be in
@@ -128,6 +131,7 @@ jobs:
       - name: Install Rust
         uses: dtolnay/rust-toolchain@stable
         with:
+          toolchain: ${{ env.RUST_VERSION }}
           components: llvm-tools-preview
           targets: ${{ matrix.platform.target }}
 
