@@ -17,6 +17,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   in its natural orientation, transforms and intrinsics are calibration only,
   and point clouds are unmirrored (EDGEAI-2021).
 
+### Security
+- Updated dependencies, including zenoh 1.10.2, rustls 0.23.49, rustls-webpki 0.103.17, webpki-roots 1.0.12, quinn-proto 0.11.19, quinn-udp 0.5.16, serde_json 1.0.157, url 2.5.9 and zstd 0.13.6, which fix 21 RustSec advisories in the previous lockfile. RUSTSEC-2026-0041 (lz4_flex 0.10) and RUSTSEC-2023-0071 (rsa 0.9) remain through zenoh 1.10.2, which pins those versions.
+
 ### Fixed
 - Organized input point clouds with row padding (`row_step` larger than `width * point_step`) are read row by row, so padding bytes are no longer read as points (EDGEAI-3093).
 - Input point clouds whose `data` is shorter than their declared size, or whose `point_step` is smaller than their fields, are skipped with a warning instead of stopping the fusion thread (EDGEAI-3093).
