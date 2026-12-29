@@ -37,6 +37,9 @@ pub struct FusionFrame {
     pub fusion_class: Vec<u8>,
     pub instance_id: Vec<u16>,
     pub track_id: Vec<u32>,
+    // Labels for the outputs built from whole objects, when they differ from
+    // vision_class and instance_id
+    object_labels: Option<(Vec<u8>, Vec<u16>)>,
 }
 
 impl FusionFrame {
@@ -55,6 +58,28 @@ impl FusionFrame {
             fusion_class: vec![UNCLASSIFIED; capacity],
             instance_id: vec![0; capacity],
             track_id: vec![0; capacity],
+            object_labels: None,
+        }
+    }
+
+    /// Move the class and instance of every point to `object_labels`, leaving
+    /// every point with no class, instance or track.
+    pub fn set_aside_object_labels(&mut self) {
+        let classes = vec![UNCLASSIFIED; self.vision_class.len()];
+        let instances = vec![0; self.instance_id.len()];
+        self.object_labels = Some((
+            std::mem::replace(&mut self.vision_class, classes),
+            std::mem::replace(&mut self.instance_id, instances),
+        ));
+        self.track_id.fill(0);
+    }
+
+    /// Class and instance of every point for the 3D boxes and the occupancy
+    /// grid: the labels last set aside, or else the point's own.
+    pub fn object_labels(&self) -> (&[u8], &[u16]) {
+        match &self.object_labels {
+            Some((classes, instances)) => (classes, instances),
+            None => (&self.vision_class, &self.instance_id),
         }
     }
 

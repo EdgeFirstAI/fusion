@@ -34,6 +34,7 @@ graph TB
         ModelSub["model/output<br/>Model"]
         InfoSub["camera/info<br/>CameraInfo"]
         TFSub["tf_static<br/>TransformStamped"]
+        FloorSub["tf<br/>TransformStamped"]
         CubeSub["radar/cube<br/>RadarCube"]
         ModelInfoSub["model/info<br/>ModelInfo"]
     end
@@ -74,6 +75,7 @@ graph TB
     ModelInfoSub --> Init
     InfoSub --> Init
     TFSub --> Init
+    FloorSub --> Init
 
     RadarThread --> RadarOut
     RadarThread --> GridOut
@@ -137,7 +139,7 @@ Each fusion thread runs a continuous processing loop:
 graph TD
     Receive["1. Receive PCD<br/>(drain to latest)"] --> Load["2. Load Shared Data<br/>Transform, CameraInfo, Model Info"]
     Load --> Project["3. Project Points<br/>3D → 2D using calibration"]
-    Project --> Classify["4. Late Fusion<br/>Classify points via mask"]
+    Project --> Classify["4. Late Fusion<br/>Classify points via mask or boxes,<br/>within the class radius for LiDAR"]
     Classify --> ModelFuse["5. Model Fusion<br/>Apply grid predictions"]
     ModelFuse --> Track["6. Track Objects<br/>(optional ByteTrack)"]
     Track --> Publish["7. Publish Results<br/>PCD, Grid, BBox3D"]
@@ -149,12 +151,33 @@ graph TD
 1. **Receive**: Drain the Zenoh subscription queue and process only the newest point cloud. Includes exponential backoff timeout (2s → 1h) when no data arrives.
 2. **Load**: Acquire locks on shared camera info, transforms, and model info. Skip frame if any required data is unavailable. The model output and fusion grid are not taken here; they are selected by stamp in steps 4 and 5.
 3. **Project**: Using the TF transform (base_link → sensor) and camera intrinsics, project 3D points to 2D camera coordinates. The original point XYZ values are **not modified** — the projection is used only to determine which pixel each point maps to for classification. The output retains the original sensor-frame coordinates and `frame_id`.
-4. **Late Fusion (Vision)**: Select the `model/output` buffered nearest the pairing target, waiting up to `SYNC_WAIT` for one stamped at or after it. For each projected point, sample its segmentation mask to assign a class label. Supports both clustered (per-cluster majority vote) and non-clustered (per-point) modes.
+4. **Late Fusion (Vision)**: Select the `model/output` buffered nearest the pairing target, waiting up to `SYNC_WAIT` for one stamped at or after it. For each projected point, sample its segmentation mask to assign a class label. Supports both clustered (per-cluster majority vote) and non-clustered (per-point) modes. LiDAR points of a class with a radius are labelled by a separate rule (see [Class Radius](#class-radius)).
 5. **Model Fusion**: Select the grid predictions nearest the pairing target (no wait) and classify points by spatial proximity to the predicted occupancy cells.
 6. **Track**: ByteTrack tracker associates detections across frames using IoU matching and Kalman filtering. Maintains object persistence for configurable duration after disappearing.
 7. **Publish**: Serialize enriched point cloud, occupancy grid, and 3D bounding boxes as ROS2 CDR messages and publish to Zenoh.
 
 **Thread Count:** 1 per enabled sensor source (radar, LiDAR)
+
+#### Class Radius
+
+`CLASS_RADIUS` gives some classes a radius. On `fusion/lidar`, a detection of such a class labels the points of the object and not the background its box or mask covers. The rule applies to detection boxes and per-box masks. A full-frame segmentation mask, and radar, are not affected.
+
+Detections of the other classes are painted first, by the clustered or per-point mode above. Then each detection of a class with a radius is worked out from its own box or mask, regardless of the others and of clusters, and painted over the result:
+
+1. **Candidates**: the points that project inside the box, or onto the mask at or above its threshold, with the mask's edge tolerance.
+2. **Level**: points are moved to `base_link` with the sensor's transform and to `base_footprint` with the floor transform. Only those 0.10 to 2.2 m above the floor are used.
+3. **Core**: the candidates whose range from the sensor is below the 15th percentile of the candidates' ranges plus the radius.
+4. **Centre**: the median `x` and the median `y` of the core.
+5. **Trim**: candidates within the radius of the centre, measured along the floor, take the detection's class, instance and track.
+6. **Fill**: other points within the radius take them too when they are connected to the core through occupied 0.1 m floor cells that share an edge or a corner. A core of fewer than 10 points is not filled.
+
+A point taken by several detections goes to the one whose centre is nearer. A point that none takes keeps the label the first pass gave it, if any. A detection with no candidate in the height band labels nothing. Only the labels change: points are not dropped, moved or reordered.
+
+**The floor** is the latest `base_link` to `base_footprint` transform on `tf`, which the navigation costmap publishes with each grid. It is used for 2 s after it is received, whatever its stamp. Without one, steps 3 to 5 run in `base_link` on points at every height, nothing is filled in, and the change is logged once each way.
+
+**3D boxes and occupancy** are built from the labels that every detection would give without a radius, so `CLASS_RADIUS` does not change `fusion/boxes3d` or `fusion/occupancy`. This second set of labels is made only when one of them is published from the LiDAR and the scan has a detection of a class with a radius.
+
+Labels are matched against `model/info`, so no class has a radius until it arrives, or when `MODEL_INFO_TOPIC` is empty. See `src/radius.rs`.
 
 **Sensor orientation assumptions:**
 
@@ -234,6 +257,7 @@ Threads communicate through shared state. Calibration, transforms and labels are
 | `CameraInfo` | tokio | Main thread (subscriber callback) | Fusion threads | Camera calibration matrix |
 | `ModelOutput` | std (`SyncedTopic`) | Zenoh callback | Fusion threads | Stamp-keyed buffer of `model/output` (`MODEL_BUFFER_SIZE`) for late fusion |
 | `Transform` | tokio | Main thread (subscriber callback) | Fusion threads | Sensor-to-base_link transforms |
+| Floor | std (`SharedFloor`) | `floor_callback` (Zenoh cb) | LiDAR fusion thread | Latest `base_link` to `base_footprint` transform and its receive time |
 | `Grid` | std (`SyncedTopic`) | Model thread | Fusion threads | Stamp-keyed buffer of ML model occupancy predictions |
 | `ModelInfo` | tokio | `model_info_callback` (Zenoh cb) | Fusion threads | Model info for dynamic label resolution |
 | Camera ring | std (`SharedCameraRing`) | Camera converter thread | Model thread | Converted camera frames by stamp (`CAMERA_BUFFER_SIZE`) |
@@ -344,6 +368,7 @@ Each fusion thread logs a line every `STATS_INTERVAL` seconds (`0` disables), pr
 | `wait` | Time spent waiting for a sample at or after the target: median, 95th percentile and maximum. |
 | `latency` | Receive time minus the point-cloud stamp (cube stamp on the cube and camera line): median, 95th percentile and maximum. |
 | `work` | Time from taking a point cloud to having published it, less its wait for `model/output`: median, 95th percentile and maximum. Point-cloud lines only. |
+| `radius` | The part of `work` spent labelling the detections of classes with a radius, for the scans that had one: median, 95th percentile and maximum. `fusion/lidar` line only, and absent when no scan had one. It leaves out the second set of labels made for LiDAR 3D boxes and occupancy. |
 
 The counters cover the interval since the last line. The delay summaries cover the last 256 samples of that interval. A thread keeps up with its sensor while `wait` and `work` together average less than the scan period. A scan that arrives during a longer turn waits for the next one, and is `skipped` only when another scan arrives in the same turn.
 
@@ -369,6 +394,7 @@ All messages use **ROS2 CDR (Common Data Representation)** serialization.
 | `model/info` | `edgefirst_msgs/ModelInfo` | Model info for dynamic label resolution |
 | `camera/info` | `sensor_msgs/CameraInfo` | Camera calibration parameters |
 | `tf_static` | `geometry_msgs/TransformStamped` | Static coordinate transforms |
+| `tf` | `geometry_msgs/TransformStamped` | `base_link` to `base_footprint`, the level floor for [Class Radius](#class-radius). Other transforms are ignored. Subscribed only when LiDAR fusion is enabled and a class has a radius |
 
 ### Output Messages
 

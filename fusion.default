@@ -48,8 +48,9 @@ MODEL_INFO_TOPIC="model/info"
 INFO_TOPIC="camera/info"
 
 # Note: The service also subscribes to tf_static for camera extrinsics
-# (position and orientation relative to sensors). This topic follows the ROS
-# TF convention and is not configurable.
+# (position and orientation relative to sensors), and to tf for the level
+# floor used by CLASS_RADIUS. These topics follow the ROS TF convention and
+# are not configurable.
 
 # ---------------------------------------------------------------------------
 # Outputs
@@ -96,6 +97,13 @@ MAX_MODEL_AGE="0.5"
 # Background class index for semantic segmentation instance detection.
 # -1 = last channel (default), 0..N = explicit index.
 BACKGROUND_INDEX="-1"
+
+# Radius in metres around each detected object within which LiDAR points take
+# its class, per class: comma-separated label=metres, from 0.1 to 3.0, for
+# example "person=0.5,chair=0.6". Labels are those of MODEL_INFO_TOPIC, in any
+# letter case. Classes not listed have no radius. Set to "none" to turn it
+# off; "" uses the default. A malformed value stops the service at startup.
+CLASS_RADIUS="person=0.5"
 
 # ---------------------------------------------------------------------------
 # Fusion model (fusion-trainer radar-camera pipeline)
