@@ -3897,6 +3897,7 @@ mod tests {
             let mut rig = scan_rig("source").await;
             rig.zenoh.source = source;
             rig.args.lidar_pcd_topic = "lidar".into();
+            rig.args.class_radius = "person=0.5".into();
             let mut state = FusionState::new(&rig.args);
             let cloud = detected_column(&rig).await;
             let time = Time { sec: 1, nanosec: 0 };
