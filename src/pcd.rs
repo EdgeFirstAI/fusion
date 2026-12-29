@@ -129,18 +129,20 @@ fn read_u32(data: &[u8], offset: usize, big_endian: bool) -> u32 {
 /// `row * width + col`. Rows start every `row_step` bytes; a `row_step`
 /// smaller than `width * point_step` is treated as `width * point_step`.
 ///
-/// `reflect` is read from a `UINT8` field of that name with a count of 1, and
-/// is 0 for every point when the cloud has no such field.
+/// `reflect` is read from a `UINT8` field of that name with a count of 1 and
+/// an offset inside `point_step`, and is 0 for every point when the cloud has
+/// no such field.
 ///
 /// # Errors
 ///
-/// Returns an error when `point_step` is smaller than a field it must hold,
+/// Returns an error when `point_step` is too small for x, y, z or cluster_id,
 /// or when `data` is shorter than `height` rows of `width` points.
 #[instrument(skip_all)]
 pub fn parse_pcd<B: AsRef<[u8]>>(pcd: &PointCloud2<B>) -> Result<FusionFrame, String> {
     let fields = pcd.fields();
-    let offsets = resolve_offsets(&fields);
+    let mut offsets = resolve_offsets(&fields);
     let stride = pcd.point_step() as usize;
+    offsets.reflect = offsets.reflect.filter(|&offset| offset < stride);
     let width = pcd.width() as usize;
     let height = pcd.height() as usize;
     let data = pcd.data();
@@ -150,10 +152,9 @@ pub fn parse_pcd<B: AsRef<[u8]>>(pcd: &PointCloud2<B>) -> Result<FusionFrame, St
     let field_end = [offsets.x, offsets.y, offsets.z]
         .into_iter()
         .chain(offsets.cluster_id)
-        .map(|offset| offset + 4)
-        .chain(offsets.reflect.map(|offset| offset + 1))
         .max()
-        .unwrap_or(0);
+        .unwrap_or(0)
+        + 4;
     let n = width
         .checked_mul(height)
         .ok_or("point cloud width x height overflows")?;
@@ -888,22 +889,36 @@ mod tests {
     }
 
     #[test]
-    fn parse_pcd_rejects_reflect_outside_point_step() {
-        let header = test_header();
-        let built = build_pcd(
-            &header,
-            2,
-            &[
-                pf("x", 0, point_field::FLOAT32),
-                pf("y", 4, point_field::FLOAT32),
-                pf("z", 8, point_field::FLOAT32),
-                pf("reflect", 12, point_field::UINT8),
-            ],
-            12,
-            &[0u8; 24],
-        );
-        let pcd = PointCloud2::from_cdr(built.into_cdr()).expect("PointCloud2 roundtrip");
-        assert!(parse_pcd(&pcd).is_err());
+    fn reflect_is_zero_when_its_field_is_outside_point_step() {
+        let header = stamped_header();
+        let mut data = Vec::new();
+        for v in POINTS.iter().flat_map(|(x, y, z)| [x, y, z]) {
+            data.extend_from_slice(&v.to_le_bytes());
+        }
+        for offset in [12, 13, u32::MAX] {
+            let built = build_pcd(
+                &header,
+                3,
+                &[
+                    pf("x", 0, point_field::FLOAT32),
+                    pf("y", 4, point_field::FLOAT32),
+                    pf("z", 8, point_field::FLOAT32),
+                    pf("reflect", offset, point_field::UINT8),
+                ],
+                12,
+                &data,
+            );
+            let pcd = PointCloud2::from_cdr(built.into_cdr()).expect("PointCloud2 roundtrip");
+
+            let frame = parse_pcd(&pcd).expect("valid point cloud");
+
+            assert_eq!(frame.x, POINTS.map(|p| p.0));
+            assert_eq!(frame.y, POINTS.map(|p| p.1));
+            assert_eq!(frame.z, POINTS.map(|p| p.2));
+            assert_eq!(frame.reflect, vec![0; 3]);
+            let late = serialize_late_fusion(&frame, &header, PCDSource::Lidar);
+            assert_eq!(read_reflect(&late), vec![0; 3]);
+        }
     }
 
     #[test]

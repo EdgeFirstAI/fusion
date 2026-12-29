@@ -396,7 +396,7 @@ When a fusion model is configured (early/mid fusion), every message instead uses
 | `instance_id` | 14 | UINT16 | Instance identifier (0 = no instance) |
 | `reflect` | 16 | UINT8 | Reflectivity, `fusion/lidar` only |
 
-`reflect` is always present on `fusion/lidar`. It is the source point's `reflect` value, unchanged, when the source cloud has a `UINT8` field of that name with a count of 1, and 0 for every point otherwise. Its meaning depends on the sensor. Points are packed without padding, so consumers find fields by name and step through points by `point_step`.
+`reflect` is always present on `fusion/lidar`. It is the source point's `reflect` value, unchanged, when the source cloud has a `UINT8` field of that name with a count of 1 that fits inside its `point_step`, and 0 for every point otherwise. Its meaning depends on the sensor. Points are packed without padding, so consumers find fields by name and step through points by `point_step`.
 
 ---
 

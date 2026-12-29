@@ -63,7 +63,8 @@ RADAR_OUTPUT_TOPIC="fusion/radar"
 
 # LiDAR fusion output topic. Only active when LIDAR_PCD_TOPIC is set.
 # Publishes LiDAR points annotated with vision_class, instance_id and
-# track_id (0 = untracked), plus the input's reflect (0 = not available).
+# track_id (0 = untracked), plus the input's reflect value. reflect is 0 for
+# every point when the input has no UINT8 reflect field.
 # Late-fusion layout is a fixed 21 bytes/point.
 # Set to "" to disable publishing.
 LIDAR_OUTPUT_TOPIC="fusion/lidar"
