@@ -13,6 +13,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - The point-cloud statistics lines count the scans `received`, `skipped`, `published` and `failed`, and summarise the `work` time per scan without the wait for `model/output`.
 - Every delay in the statistics lines has a 95th percentile, `p95`, between `p50` and `max`.
 
+### Changed
+
+- Each Zenoh link queues up to 16 batches for `fusion/lidar`, `fusion/radar` and the other output topics instead of 2, so fewer output clouds are dropped when the CPU is busy. Messages are still dropped when the queue stays full.
+
 ## [1.11.0] - 2026-12-13
 
 A fixed late-fusion point layout for consumers that join classes to LiDAR points by index, camera frames under the HAL format names, and dependency security updates.
