@@ -2530,31 +2530,37 @@ mod tests {
         const SCANS: u64 = 100;
         let rig = scan_rig("stall").await;
         let mut state = FusionState::new(&rig.args);
-        // Older than every scan, so each turn waits for the full sync wait.
         let model_stamp = stamp::ns_to_time(SCAN_BASE_NS - 1);
         rig.data
             .model_output
             .push(model_stamp, model_with_stamp(model_stamp));
 
+        for i in 0..2 {
+            rig.input.put(scan(i)).await.unwrap();
+        }
+        rig.turn(&mut state).await;
+        assert_eq!(counts(&state.stats), [2, 1, 1, 0]);
+
         let session = rig.session.clone();
         let key = rig.input.key_expr().clone();
         let producer = std::thread::spawn(move || {
-            for i in 0..SCANS {
+            for i in 2..SCANS {
                 let payload = if i % 9 == 4 { vec![0u8; 3] } else { scan(i) };
                 session.put(&key, payload).wait().unwrap();
                 std::thread::sleep(Duration::from_millis(3));
             }
         });
-        while state.stats.received < SCANS {
+        let deadline = std::time::Instant::now() + Duration::from_secs(10);
+        while state.stats.received < SCANS && std::time::Instant::now() < deadline {
             rig.turn(&mut state).await;
             let [received, skipped, published, failed] = counts(&state.stats);
             assert_eq!(received, skipped + published + failed);
         }
-        producer.join().unwrap();
-
-        let [received, skipped, published, _] = counts(&state.stats);
-        assert_eq!(received, SCANS);
-        assert!(skipped > 0 && published > 0);
+        let [received, _, published, _] = counts(&state.stats);
+        if received == SCANS || producer.is_finished() {
+            producer.join().expect("producer thread panicked");
+        }
+        assert_eq!(received, SCANS, "scans missing at the deadline");
 
         let outputs: Vec<Sample> = rig.output.drain().collect();
         assert_eq!(outputs.len() as u64, published);

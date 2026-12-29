@@ -336,8 +336,8 @@ Each fusion thread logs a line every `STATS_INTERVAL` seconds (`0` disables), pr
 | `grid_too_far`, `grid_missing` | The same for fusion-grid selections against `MAX_GRID_DELTA`. Point-cloud lines only. |
 | `received` | Point clouds taken from the subscriber. Always `skipped` + `published` + `failed`. Point-cloud lines only, as are the next three. |
 | `skipped` | Point clouds discarded unread because a newer one was already waiting when the thread came back for the next. |
-| `published` | Point clouds processed and handed to Zenoh without an error. A message that Zenoh drops on the way to a subscriber still counts. With an empty output topic it counts the processed clouds. |
-| `failed` | Point clouds that could not be read, that arrived before the camera info, or whose output Zenoh refused. Each is logged. |
+| `published` | Point clouds processed, with the output cloud handed to Zenoh without an error. The results of publishing `fusion/boxes3d` and the grid don't count. An output cloud that Zenoh drops on the way to a subscriber still counts. With an empty output topic it counts the processed clouds. |
+| `failed` | Point clouds that could not be read, that arrived before the camera info, or whose output cloud Zenoh refused. Each is logged. |
 | `stale` | Camera frames skipped because they arrived too long after capture, so their camera buffer may already be overwritten. Cube and camera line only. |
 | `delta` | Signed stamp difference (candidate minus target) of paired selections: median, and 95th percentile and largest magnitude. |
 | `grid_delta` | The same for paired grids (grid stamp minus point-cloud stamp). |
@@ -345,7 +345,7 @@ Each fusion thread logs a line every `STATS_INTERVAL` seconds (`0` disables), pr
 | `latency` | Receive time minus the point-cloud stamp (cube stamp on the cube and camera line): median, 95th percentile and maximum. |
 | `work` | Time from taking a point cloud to having published it, less its wait for `model/output`: median, 95th percentile and maximum. Point-cloud lines only. |
 
-The counters cover the interval since the last line. The delay summaries cover the last 256 samples of that interval. A thread keeps up with its sensor while `wait` and `work` together average less than the scan period. A scan that arrives during a longer turn waits for the next one, and is `skipped` only when another scan arrives in the same turn.
+The counters cover the interval since the last line. The delay summaries cover the last 256 samples of that interval. `skipped` counts the scans lost to long turns. A scan that arrives during a turn waits for the next one, and is `skipped` only when another scan arrives in the same turn.
 
 Warnings name the topics and the difference: `[<pipeline>] model/output stamp is … s from the point cloud`, separately `[<pipeline>] fusion grid stamp is … s from the point cloud`, and for the cube pairing `<radar cube topic> and <camera topic> stamps differ by …`. Each is logged the first time its limit is exceeded, and again at most once per stats interval while skips continue; with `STATS_INTERVAL=0` each is logged once per run. The stale-conversion warning follows the same rule.
 
