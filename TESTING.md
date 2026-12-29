@@ -15,6 +15,7 @@ The test suite covers:
 - **3D-to-2D projection** (`transform::projection_test`) - Tests camera matrix projection math
 - **Model postprocessing** (`fusion_model::swap_axes_test`) - Validates sigmoid/log1p output transforms
 - **Class radius** (`radius::tests`) - Labels synthetic clouds of people, walls, chairs and floor, with a level or tilted sensor and with or without the floor transform
+- **Class radius beside other objects** (`radius_scenes::tests`) - Ray-casts a person beside a chair, a wall, a doorway, a second person and a post, with a right or wrong floor transform, and checks how many points of each are labelled
 - **Class radius in the pipeline** (`tests`) - Checks other classes, 3D boxes, occupancy, point order and reflectivity with a radius set, and a transform on `tf` from receipt until it is stale
 - **Settings** (`args::tests`, `tests/env_scrub.rs`) - Validates accepted and rejected values, and empty values
 
@@ -78,7 +79,7 @@ zenoh-cli subscribe "fusion/boxes3d"
 
 ### Class Radius
 
-With LiDAR fusion running and a person in view, compare `fusion/lidar` with `CLASS_RADIUS="person=0.5"` and `CLASS_RADIUS="none"`. With the radius, the person's points are class `person` and the wall and floor behind them are not. The log says when the floor transform on `tf` is first used and when it is missing. The `radius` summary on the `[fusion/lidar]` statistics line gives the time this takes per scan.
+With LiDAR fusion running and a person in view, compare `fusion/lidar` with `CLASS_RADIUS="person=0.5"` and `CLASS_RADIUS="none"`. With the radius, the person's points are class `person` and the wall and floor behind them are not. Before comparing, check that the costmap's `MOUNTING_HEIGHT` is the height of `base_link` above the floor. The log says when the model's labels are missing, and when the floor transform on `tf` is first used and when it is missing. The `radius` summary on the `[fusion/lidar]` statistics line gives the time this takes per scan.
 
 ### Profiling
 

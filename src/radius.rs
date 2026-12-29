@@ -13,7 +13,7 @@ use std::{
 };
 
 use edgefirst_schemas::geometry_msgs::Transform;
-use log::warn;
+use log::{info, warn};
 use nalgebra::{Isometry3, Point3};
 
 use crate::{check_in_bounds, pcd::FusionFrame, transform::isometry_from_transform};
@@ -89,6 +89,8 @@ pub struct ClassRadii {
     radii: Vec<(String, f32)>,
     labels: Vec<String>,
     table: RadiusTable,
+    /// Whether the model's labels were known at the last update.
+    labels_known: Option<bool>,
 }
 
 impl ClassRadii {
@@ -100,17 +102,30 @@ impl ClassRadii {
                 .collect(),
             labels: Vec::new(),
             table: RadiusTable::NONE,
+            labels_known: None,
         }
     }
 
     /// Radii by class index in `labels`, matched ignoring letter case. No
-    /// class has a radius while `labels` is `None`. Logs the configured labels
-    /// that are not in `labels` each time `labels` changes.
+    /// class has a radius while `labels` is `None` or empty, which is logged
+    /// each time it changes. Logs the configured labels that are not in
+    /// `labels` each time `labels` changes.
     pub fn update(&mut self, labels: Option<&[String]>) -> &RadiusTable {
         if self.radii.is_empty() {
             return &RadiusTable::NONE;
         }
-        let unknown = self.resolve(labels.unwrap_or_default());
+        let labels = labels.unwrap_or_default();
+        if self.note_labels(!labels.is_empty()) {
+            if labels.is_empty() {
+                warn!(
+                    "No labels from the model info topic; CLASS_RADIUS is not applied and every \
+                     point a detection covers is labelled"
+                );
+            } else {
+                info!("Received the model's labels; CLASS_RADIUS is applied");
+            }
+        }
+        let unknown = self.resolve(labels);
         if !unknown.is_empty() {
             warn!(
                 "CLASS_RADIUS has labels the model does not have, which are ignored: {}",
@@ -118,6 +133,12 @@ impl ClassRadii {
             );
         }
         &self.table
+    }
+
+    /// Record whether the model's labels are known. Returns true when that is
+    /// new.
+    fn note_labels(&mut self, known: bool) -> bool {
+        self.labels_known.replace(known) != Some(known)
     }
 
     /// Rebuild the table if `labels` changed, and return the configured labels
@@ -202,6 +223,8 @@ pub struct RadiusPainter {
     z: Vec<f32>,
     /// Squared distance from each point to the centre it was labelled from.
     nearest: Vec<f32>,
+    /// Whether each point had no class before any instance was painted.
+    unclassified: Vec<bool>,
     /// Points selected in the image that are within the height band.
     candidates: Vec<usize>,
     /// Range from the sensor of each candidate.
@@ -212,10 +235,12 @@ pub struct RadiusPainter {
 }
 
 impl RadiusPainter {
-    /// Give the points of each instance its class, instance and track, over
-    /// the labels they have. A point taken by several instances goes to the
-    /// one whose centre is nearest along the floor. Other points keep their
-    /// labels, and nothing else in `frame` changes.
+    /// Give the points of each instance its class, instance and track. The
+    /// points a detection selected in the image take them over the labels they
+    /// have, and the others only when `frame` gives them no class. A point
+    /// taken by several instances goes to the one whose centre is nearest along
+    /// the floor. Other points keep their labels, and nothing else in `frame`
+    /// changes.
     ///
     /// `sensor_in_base` is the pose of the point cloud's frame in `base_link`.
     /// Without `floor`, points at any height can be labelled and only the
@@ -231,6 +256,9 @@ impl RadiusPainter {
         self.transform_points(frame, &level);
         self.nearest.clear();
         self.nearest.resize(frame.len, f32::INFINITY);
+        self.unclassified.clear();
+        self.unclassified
+            .extend(frame.vision_class.iter().map(|&c| c == UNCLASSIFIED));
         let band = if floor.is_some() {
             HEIGHT_BAND
         } else {
@@ -285,7 +313,8 @@ impl RadiusPainter {
             let points = (&self.x[..], &self.y[..], &self.z[..]);
             self.fill
                 .connect(points, &self.core, center, instance.radius, band);
-            for (i, dist2) in self.fill.connected() {
+            let connected = self.fill.connected();
+            for (i, dist2) in connected.filter(|&(i, _)| self.unclassified[i]) {
                 take_point(frame, &mut self.nearest, i, dist2, instance);
             }
         }
@@ -701,40 +730,33 @@ mod tests {
     #[test]
     fn a_point_taken_twice_goes_to_the_nearer_centre_in_either_order() {
         let mut scene = Scene::new();
-        scene.person(1, 2.5, 0.3);
-        scene.person(2, 2.5, -0.3);
-        // Each box also covers the near side of the other person.
-        let mut instances = [1, 2].map(|id| {
+        // Most points of each detection are on a column at 0.3 m to one side,
+        // which puts the centres on the columns. Both cover the ones between.
+        for (id, side) in [(1, 0.3), (2, -0.3)] {
+            let column = steps(0.2, 1.4, 0.04).map(move |z| [2.5, side, z]);
+            scene.add(Part::Person(id), column);
+        }
+        let between = [0.12, 0.06, 0.02, -0.02, -0.06, -0.12];
+        scene.add(Part::Chair, between.map(|y| [2.5, y, 0.8]));
+        let mut instances = [(1, 0.3), (2, -0.3)].map(|(id, side)| {
             let mut instance = scene.instance(Part::Person(id), 0.0);
-            if let Region::Box { half_size, .. } = &mut instance.region {
-                half_size.0 += 0.09;
+            let edge = |y: f32| 0.5 - 0.6 * y / 2.5;
+            let (near, far) = (edge(-side / 2.0), edge(side * 1.1));
+            if let Region::Box { center, half_size } = &mut instance.region {
+                center.0 = (near + far) / 2.0;
+                half_size.0 = (near - far).abs() / 2.0;
             }
             instance
         });
-        for (k, id) in [(0, 2), (1, 1)] {
-            let alone = scene.paint(&instances[k..=k], true);
-            let own = instances[k].instance_id;
-            assert!(scene.count(&alone, Part::Person(id), own, 0.12, 2.0)[1] > 0);
+        for instance in &instances {
+            let alone = scene.paint(std::slice::from_ref(instance), true);
+            let taken = scene.count(&alone, Part::Chair, instance.instance_id, 0.0, 2.0);
+            assert_eq!(taken, [6, 6]);
         }
-        let centres: Vec<_> = instances
-            .iter()
-            .map(|instance| {
-                let mut painter = RadiusPainter::default();
-                let frame = scene.frame();
-                painter.transform_points(&frame, &scene.sensor);
-                painter.find_candidates(&frame, instance, HEIGHT_BAND);
-                painter.find_center(0.5).unwrap()
-            })
-            .collect();
         for _ in 0..2 {
             let frame = scene.paint(&instances, true);
-            for i in 0..frame.len {
-                let [x, y, z] = scene.points[i];
-                if z < 0.12 {
-                    continue;
-                }
-                let first_is_nearer = distance2(x, y, centres[0]) < distance2(x, y, centres[1]);
-                assert_eq!(frame.instance_id[i], if first_is_nearer { 1 } else { 2 });
+            for (i, [_, y, _]) in scene.points.iter().enumerate() {
+                assert_eq!(frame.instance_id[i], if *y > 0.0 { 1 } else { 2 }, "{y}");
             }
             instances.swap(0, 1);
         }
@@ -873,7 +895,15 @@ mod tests {
                 frame.track_id[i],
             );
             let person = matches!(scene.parts[i], Part::Person(_)) && scene.points[i][2] > 0.12;
-            assert_eq!(labels, if person { (PERSON, 1, 101) } else { (7, 9, 11) },);
+            let in_image = check_in_bounds(&frame.proj_u[i], &frame.proj_v[i]);
+            assert_eq!(
+                labels,
+                if person && in_image {
+                    (PERSON, 1, 101)
+                } else {
+                    (7, 9, 11)
+                },
+            );
         }
 
         // The same painter gives the same labels to a second, smaller cloud.
@@ -976,6 +1006,24 @@ mod tests {
         assert_eq!(classes.resolve(&second), ["person"]);
         let table = classes.update(Some(&second));
         assert_eq!((table.get(0), table.get(1)), (Some(1.0), None));
+    }
+
+    #[test]
+    fn missing_model_labels_are_reported_when_that_changes() {
+        let mut classes = ClassRadii::new(vec![("person".into(), 0.5)]);
+        assert_eq!(classes.labels_known, None);
+        let labels = names(&["person"]);
+        for (labels, known) in [
+            (None, false),
+            (Some(&labels[..]), true),
+            (Some(&[][..]), false),
+        ] {
+            assert_eq!(classes.update(labels).is_empty(), !known);
+            assert_eq!(classes.labels_known, Some(known));
+        }
+        let states = [false, true, true, false, false];
+        let reported = states.map(|known| classes.note_labels(known));
+        assert_eq!(reported, [false, true, false, true, false]);
     }
 
     #[test]

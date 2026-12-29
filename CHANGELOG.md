@@ -18,7 +18,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Changed
 
-- On `fusion/lidar`, a detection box or per-box mask of a class with a radius labels the points within that radius of the object's centre instead of every point or cluster it covers. With a recent floor transform, floor points are left out and connected points the detection missed are included. Other classes, full-frame segmentation masks, `fusion/radar`, `fusion/boxes3d` and `fusion/occupancy` are unchanged.
+- With the default settings, `person` labels on `fusion/lidar` cover different points: only those within 0.5 m of the person's centre, and no longer the background in the detection. `CLASS_RADIUS="none"` restores the earlier labels.
+- On `fusion/lidar`, a detection box or per-box mask of a class with a radius labels the points within that radius of the object's centre instead of every point or cluster it covers. With a recent floor transform, floor points are left out and connected points that no detection labelled are included.
+- On `fusion/lidar`, a point or cluster covered by detections of a class with a radius and of another class takes the other class, unless the point is within the radius and in the first detection's own box or mask.
+- Full-frame segmentation masks, `fusion/radar`, `fusion/boxes3d` and `fusion/occupancy` are not affected by `CLASS_RADIUS`.
 
 ## [1.11.0] - 2026-12-13
 

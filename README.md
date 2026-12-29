@@ -230,9 +230,13 @@ A detection box or mask also covers the wall and floor behind an object. For eac
 | `chair=0.6` | Chairs 0.6 m. People have no radius |
 | `none` | Off |
 
-Labels are those of the model, in any letter case. One the model does not have is ignored with a warning. Metres are a plain decimal number from 0.1 to 3.0. A malformed entry, a repeated label or a number out of range stops the service at startup with a message naming the entry. Classes without a radius are labelled as before.
+Labels are those of the model, in any letter case. One the model does not have is ignored with a warning. Until the labels arrive on `model/info`, and always when `MODEL_INFO_TOPIC` is empty or the model lists no labels, no class has a radius and every point a detection covers is labelled; the log says so when it starts and when it ends. Metres are a plain decimal number from 0.1 to 3.0. A malformed entry, a repeated label or a number out of range stops the service at startup with a message naming the entry. Classes without a radius are labelled as before.
 
-Leaving out the floor and filling in missed points need the `base_link` to `base_footprint` transform that the navigation costmap publishes on `tf`. Without it labels are only trimmed to the radius, and can include some floor. See [Class Radius](ARCHITECTURE.md#class-radius) for the rule.
+Leaving out the floor and filling in missed points need the `base_link` to `base_footprint` transform that the navigation costmap publishes on `tf`. Without it labels are only trimmed to the radius, and can include some floor.
+
+That transform must be right. The costmap builds it from its `MOUNTING_HEIGHT`, which must be the height of `base_link` above the floor, and from its levelling. When the floor in it is 0.10 m or more too high at the object, floor points and anything else within the radius can take the object's class. That is 0.10 m of mounting height, or a level error or ramp of 2.3° for an object 2.5 m away and 1° at 6 m. When it is too low, the object's lowest points are left out.
+
+An object that touches a detected one, or stands within about 0.2 m of it, can also take its class out to the radius, unless another detection already labelled it. See [Class Radius](ARCHITECTURE.md#class-radius) for the rule.
 
 **Tracking Configuration:**
 
@@ -332,6 +336,7 @@ fusion/
 │   ├── mask.rs            # Segmentation mask processing, flood fill
 │   ├── pcd.rs             # Point cloud parsing and serialization
 │   ├── radius.rs         # Class labels within a radius of each object
+│   ├── radius_scenes.rs  # Ray-cast scenes that test the class radius
 │   ├── transform.rs       # 3D-to-2D projection, coordinate transforms
 │   ├── simd.rs           # NEON SIMD kernels (aarch64) with scalar fallback
 │   ├── tracker.rs         # ByteTrack multi-object tracker

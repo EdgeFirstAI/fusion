@@ -15,6 +15,7 @@ use log::{error, info, trace, warn};
 use mask::{mask_instance, process_mask, resolve_box_label, Box2D, ProcessedMask, UNCLASSIFIED};
 use pcd::{
     parse_pcd, serialize_classes, serialize_grid, serialize_late_fusion, CloudHeader, FusionFrame,
+    LabelBuffers,
 };
 use radius::{ClassRadii, Floor, Instance, RadiusPainter, RadiusTable, Region, SharedFloor};
 use std::{
@@ -49,6 +50,8 @@ mod kalman;
 mod mask;
 mod pcd;
 mod radius;
+#[cfg(test)]
+mod radius_scenes;
 mod simd;
 mod stamp;
 mod stats;
@@ -795,6 +798,7 @@ struct RadiusLimiter {
     classes: ClassRadii,
     painter: RadiusPainter,
     floor_known: Option<bool>,
+    label_buffers: LabelBuffers,
 }
 
 impl RadiusLimiter {
@@ -803,6 +807,7 @@ impl RadiusLimiter {
             classes: ClassRadii::new(args.class_radii()),
             painter: RadiusPainter::default(),
             floor_known: None,
+            label_buffers: LabelBuffers::default(),
         }
     }
 
@@ -950,6 +955,7 @@ async fn fusion_turn(
         }
     }
 
+    frame.lend_label_buffers(std::mem::take(&mut limiter.label_buffers));
     let ids = fusion(
         &mut frame,
         transform,
@@ -976,6 +982,7 @@ async fn fusion_turn(
         *frame_index,
     )
     .await;
+    limiter.label_buffers = frame.take_label_buffers();
     if published {
         stats.published += 1;
     } else {
@@ -3749,22 +3756,9 @@ mod tests {
             .into_cdr()
     }
 
-    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-    async fn lidar_labels_use_the_floor_on_tf_while_it_is_recent() {
-        let mut rig = scan_rig("floor").await;
-        rig.args.lidar_pcd_topic = "lidar".into();
-        rig.args.class_radius = "Person=0.5".into();
-        assert!(rig.args.class_radius_enabled());
-        let _floor_sub = rig
-            .session
-            .declare_subscriber("test/floor/tf")
-            .callback_mut(floor_callback(rig.data.floor.clone()))
-            .await
-            .unwrap();
-        let mut state = FusionState::new(&rig.args);
-
-        // Labels the 12 upper points of a column whose box leaves out the
-        // lowest, with the floor 0.5 m below the sensor.
+    /// A cloud of a column of 13 points standing on a floor 0.5 m below the
+    /// sensor, after giving `rig` a person's box that covers the upper 12.
+    async fn detected_column(rig: &ScanRig) -> Vec<u8> {
         let mut points = Vec::new();
         for k in 0..13 {
             for v in [2.0f32, 0.0, -0.35 + k as f32 * 0.05] {
@@ -3797,6 +3791,7 @@ mod tests {
             .build()
             .unwrap()
             .into_cdr();
+
         // The camera looks along +z, so its frame turns +z to the sensor's +x.
         rig.data.tf_static.lock().await.insert(
             (BASE_LINK_FRAME_ID.into(), "camera".into()),
@@ -3815,6 +3810,30 @@ mod tests {
             .unwrap();
         rig.data.model_output.push(model_stamp, model);
         *rig.data.model_info.lock().await = Some(PERSON_AND_CHAIR.map(str::to_string).to_vec());
+        cloud
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn lidar_labels_use_the_floor_on_tf_while_it_is_recent() {
+        let mut rig = scan_rig("floor").await;
+        rig.args.lidar_pcd_topic = "lidar".into();
+        rig.args.class_radius = "Person=0.5".into();
+        assert!(rig.args.class_radius_enabled());
+        let _floor_sub = rig
+            .session
+            .declare_subscriber("test/floor/tf")
+            .callback_mut(floor_callback(rig.data.floor.clone()))
+            .await
+            .unwrap();
+        let mut state = FusionState::new(&rig.args);
+
+        let cloud = detected_column(&rig).await;
+        rig.zenoh.grid_publ = Some(
+            rig.session
+                .declare_publisher("test/floor/grid")
+                .await
+                .unwrap(),
+        );
 
         let old = Time { sec: 1, nanosec: 0 };
         let put = |parent, child, height| {
@@ -3857,5 +3876,32 @@ mod tests {
         assert_eq!(labelled, [12, 13, 12]);
         assert_eq!(state.stats.radius_ns.len(), 3);
         assert_eq!(state.limiter.floor_known, Some(false));
+        assert!(state.limiter.label_buffers.0.capacity() >= 13);
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn radar_points_are_labelled_without_a_radius() {
+        for (source, step, labelled) in [(PCDSource::Lidar, 21, 13), (PCDSource::Radar, 20, 12)] {
+            let mut rig = scan_rig("source").await;
+            rig.zenoh.source = source;
+            rig.args.lidar_pcd_topic = "lidar".into();
+            let mut state = FusionState::new(&rig.args);
+            let cloud = detected_column(&rig).await;
+            let time = Time { sec: 1, nanosec: 0 };
+            let msg = footprint_msg(BASE_LINK_FRAME_ID, BASE_FOOTPRINT_FRAME_ID, time, 0.5);
+            let pose = TransformStamped::from_cdr(msg).unwrap().transform();
+            *rig.data.floor.lock().unwrap() = Floor::new(&pose, Instant::now());
+
+            rig.input.put(cloud).await.unwrap();
+            rig.turn(&mut state).await;
+            let sample = rig.output.recv_async().await.unwrap();
+            let out = PointCloud2::from_cdr(sample.payload().to_bytes().to_vec()).unwrap();
+            assert_eq!(out.point_step(), step);
+            let points = out.data().chunks_exact(step as usize);
+            let people = points.filter(|p| p[12] == 0).count();
+            assert_eq!(people, labelled, "{source:?}");
+            let is_lidar = source == PCDSource::Lidar;
+            assert_eq!(state.stats.radius_ns.len(), is_lidar as usize);
+        }
     }
 }

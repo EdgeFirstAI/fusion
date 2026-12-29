@@ -169,15 +169,22 @@ Detections of the other classes are painted first, by the clustered or per-point
 3. **Core**: the candidates whose range from the sensor is below the 15th percentile of the candidates' ranges plus the radius.
 4. **Centre**: the median `x` and the median `y` of the core.
 5. **Trim**: candidates within the radius of the centre, measured along the floor, take the detection's class, instance and track.
-6. **Fill**: other points within the radius take them too when they are connected to the core through occupied 0.1 m floor cells that share an edge or a corner. A core of fewer than 10 points is not filled.
+6. **Fill**: other points within the radius take them too when no detection of another class labelled them and they are connected to the core through occupied 0.1 m floor cells that share an edge or a corner. A core of fewer than 10 points is not filled.
 
 A point taken by several detections goes to the one whose centre is nearer. A point that none takes keeps the label the first pass gave it, if any. A detection with no candidate in the height band labels nothing. Only the labels change: points are not dropped, moved or reordered.
 
+The rule measures distance and does not recognise shapes, so its result depends on what is near the object:
+
+- **Something touching the object**, such as a chair, a door post, a wall close behind or a second person that was not detected, is connected to the core and takes the label out to the radius, unless a detection of another class labelled it. An empty floor cell always separates things 0.28 m apart, and never things less than 0.1 m apart.
+- **Something in front of the object, inside its box**, belongs to the core when it is among the nearest candidates. When it holds at least 15% of the candidates and is nearer than the object by more than the radius, it is the whole core: it takes the label and the object gets none. A post 0.6 m in front of a person 4 m away does this. When it is within the radius, both are labelled.
+
 **The floor** is the latest `base_link` to `base_footprint` transform on `tf`, which the navigation costmap publishes with each grid. It is used for 2 s after it is received, whatever its stamp. Without one, steps 3 to 5 run in `base_link` on points at every height, nothing is filled in, and the change is logged once each way.
+
+The transform's height and level must be right. The costmap sets them from its `MOUNTING_HEIGHT` and its levelling. Where the floor appears 0.10 m or more above zero, its points are in the height band: they are labelled, and they connect everything within the radius to the core. A level error or a ramp of 2.3° does this 2.5 m from the sensor, and one of 1° does it at 6 m. A floor that appears too low leaves out the object's lowest points.
 
 **3D boxes and occupancy** are built from the labels that every detection would give without a radius, so `CLASS_RADIUS` does not change `fusion/boxes3d` or `fusion/occupancy`. This second set of labels is made only when one of them is published from the LiDAR and the scan has a detection of a class with a radius.
 
-Labels are matched against `model/info`, so no class has a radius until it arrives, or when `MODEL_INFO_TOPIC` is empty. See `src/radius.rs`.
+Labels are matched against `model/info`, so no class has a radius until it arrives, or when `MODEL_INFO_TOPIC` is empty or the model lists no labels. The log says when the labels are missing and when they arrive. See `src/radius.rs`.
 
 **Sensor orientation assumptions:**
 

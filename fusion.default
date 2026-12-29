@@ -103,6 +103,11 @@ BACKGROUND_INDEX="-1"
 # example "person=0.5,chair=0.6". Labels are those of MODEL_INFO_TOPIC, in any
 # letter case. Classes not listed have no radius. Set to "none" to turn it
 # off; "" uses the default. A malformed value stops the service at startup.
+# No class has a radius until the model's labels arrive, or when
+# MODEL_INFO_TOPIC is empty or the model lists no labels. The log says so.
+# The floor comes from the navigation costmap's transform on tf, so the
+# costmap's MOUNTING_HEIGHT and levelling must be right: a floor 0.10 m or more
+# too high labels floor points and other objects within the radius.
 CLASS_RADIUS="person=0.5"
 
 # ---------------------------------------------------------------------------

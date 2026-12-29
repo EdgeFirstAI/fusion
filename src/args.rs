@@ -23,6 +23,8 @@ const CLASS_RADIUS_RANGE: (f64, f64) = (0.1, 3.0);
 ///
 /// Empty text means `person=0.5`. `none`, in any letter case, gives an empty
 /// list. Metres are digits with an optional decimal part, from 0.1 to 3.0.
+/// Spaces and tabs around the text, an entry, a label and a number are
+/// ignored. An entry is split at its first `=`.
 ///
 /// # Errors
 ///
@@ -30,18 +32,21 @@ const CLASS_RADIUS_RANGE: (f64, f64) = (0.1, 3.0);
 /// label, has a malformed or out-of-range number, or repeats an earlier label
 /// ignoring letter case.
 pub fn parse_class_radius(text: &str) -> Result<Vec<(String, f32)>, String> {
-    let text = match text.trim() {
+    fn trim(s: &str) -> &str {
+        s.trim_matches([' ', '\t'])
+    }
+    let text = match trim(text) {
         "" => DEFAULT_CLASS_RADIUS,
         t if t.eq_ignore_ascii_case("none") => return Ok(Vec::new()),
         t => t,
     };
     let mut radii: Vec<(String, f32)> = Vec::new();
-    for entry in text.split(',').map(str::trim) {
+    for entry in text.split(',').map(trim) {
         let fail = |reason: &str| Err(format!("CLASS_RADIUS entry {entry:?} {reason}"));
         let Some((label, metres)) = entry.split_once('=') else {
             return fail("is not label=metres");
         };
-        let (label, metres) = (label.trim(), metres.trim());
+        let (label, metres) = (trim(label), trim(metres));
         if label.is_empty() {
             return fail("has no label");
         }
@@ -830,7 +835,7 @@ mod tests {
 
     #[test]
     fn class_radius_accepts_label_and_metres_pairs() {
-        let cases: [(&str, &[(&str, f32)]); 12] = [
+        let cases: [(&str, &[(&str, f32)]); 17] = [
             ("person=0.5", &[("person", 0.5)]),
             (
                 "Person = 0.4 , chair=0.6",
@@ -846,6 +851,14 @@ mod tests {
             ("person=3.0", &[("person", 3.0)]),
             ("person=1", &[("person", 1.0)]),
             ("person=2.25", &[("person", 2.25)]),
+            (
+                "\t person\t=\t0.5 ,\tchair = 1\t",
+                &[("person", 0.5), ("chair", 1.0)],
+            ),
+            (" \t", &[("person", 0.5)]),
+            ("\u{a0}person=0.5", &[("\u{a0}person", 0.5)]),
+            ("person=0.09999999999999999999", &[("person", 0.1)]),
+            ("person=3.00000000000000000001", &[("person", 3.0)]),
         ];
         for (text, expected) in cases {
             assert_eq!(radii(text), pairs(expected), "{text:?}");
@@ -872,6 +885,12 @@ mod tests {
             ("person=5e-1", "person=5e-1"),
             ("person=0.5m", "person=0.5m"),
             ("person=0.5=1", "person=0.5=1"),
+            ("a=b=0.5", "a=b=0.5"),
+            ("person=0.5\u{a0}", "person=0.5\u{a0}"),
+            ("person=0.5\n", "person=0.5\n"),
+            ("\u{a0}", "\u{a0}"),
+            ("none\u{feff}", "none\u{feff}"),
+            ("person=0.0999999999999999", "person=0.0999999999999999"),
             ("person=.5", "person=.5"),
             ("person=1.", "person=1."),
             ("person=nan", "person=nan"),
