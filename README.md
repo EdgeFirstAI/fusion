@@ -221,7 +221,7 @@ See [Timestamps and Temporal Alignment](ARCHITECTURE.md#timestamps-and-temporal-
 
 #### Class Radius
 
-A detection box or mask also covers the wall and floor behind an object. For each class listed in `CLASS_RADIUS`, `fusion/lidar` labels the points of the object itself: those within the radius of its centre, including the ones the detection missed. The setting decides which points get a class label and nothing else.
+A detection box or mask also covers the wall and floor behind an object. For each class listed in `CLASS_RADIUS`, `fusion/lidar` labels the points of the object itself: those within the radius of its centre, including the ones the detection narrowly missed. The setting decides which points get a class label and nothing else.
 
 | Value | Meaning |
 |-------|---------|
@@ -234,9 +234,9 @@ Labels are those of the model, in any letter case. One the model does not have i
 
 Leaving out the floor and filling in missed points need the `base_link` to `base_footprint` transform that the navigation costmap publishes on `tf`. Without it labels are only trimmed to the radius, and can include some floor.
 
-That transform must be right. The costmap builds it from its `MOUNTING_HEIGHT`, which must be the height of `base_link` above the floor, and from its levelling. When the floor in it is 0.10 m or more too high at the object, floor points and anything else within the radius can take the object's class. That is 0.10 m of mounting height, or a level error or ramp of 2.3° for an object 2.5 m away and 1° at 6 m. When it is too low, the object's lowest points are left out.
+That transform must be right. The costmap builds it from its `MOUNTING_HEIGHT`, which must be the height of `base_link` above the floor, and from its levelling. When the floor in it is 0.10 m or more too high at the object, floor points beside the object can take its class. That is 0.10 m of mounting height, or a level error or ramp of 2.3° for an object 2.5 m away and 1° at 6 m. When it is too low, the object's lowest points are left out.
 
-An object that touches a detected one, or stands within about 0.2 m of it, can also take its class out to the radius, unless another detection already labelled it. See [Class Radius](ARCHITECTURE.md#class-radius) for the rule.
+Missed points are filled in only next to the ones the detection found, so the nearest part of something that touches the object can take its class too, up to about 0.2 m, unless another detection already labelled it. See [Class Radius](ARCHITECTURE.md#class-radius) for the rule.
 
 **Tracking Configuration:**
 

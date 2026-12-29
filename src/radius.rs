@@ -25,8 +25,13 @@ const HEIGHT_BAND: (f32, f32) = (0.10, 2.2);
 const NEAR_QUANTILE: f32 = 0.15;
 /// Fewest core points for which missed points are filled in.
 const MIN_FILL_POINTS: usize = 10;
-/// Side of the floor cells that connect points to the core, in metres.
+/// Side of the floor cells used to fill in missed points, in metres.
 const CELL_SIZE: f32 = 0.1;
+/// Largest distance from the centre, in metres, of the core points that filling
+/// in starts from.
+const FILL_START_RADIUS: f32 = 0.3;
+/// Number of cells that filling in reaches from the cells it starts in.
+const FILL_REACH: usize = 1;
 /// How long a floor transform is usable after it is received.
 const FLOOR_LIFETIME: Duration = Duration::from_secs(2);
 
@@ -421,15 +426,17 @@ fn quantile(values: &mut [f32], q: f32) -> Option<f32> {
     Some(low + (high - low) * rank.fract())
 }
 
-/// Finds the points within a circle that are connected to the core through
-/// occupied floor cells sharing an edge or a corner.
+/// Finds the points within a circle that are in the floor cells of the core
+/// points near its centre, or in cells up to [`FILL_REACH`] away through
+/// occupied cells sharing an edge or a corner.
 #[derive(Default)]
 struct Fill {
     /// Points in the circle and the height band, with their cell and squared
     /// distance from the centre.
     members: Vec<(usize, usize, f32)>,
     cells: Vec<Cell>,
-    stack: Vec<usize>,
+    /// Cells marked as connected, in the order they were reached.
+    reached: Vec<usize>,
 }
 
 #[derive(Clone, Copy, PartialEq)]
@@ -470,25 +477,32 @@ impl Fill {
             }
         });
 
-        self.stack.clear();
+        let start = radius.min(FILL_START_RADIUS);
+        self.reached.clear();
         for &i in core {
-            if distance2(x[i], y[i], center) <= radius2 {
+            if distance2(x[i], y[i], center) <= start * start {
                 self.reach(cell_of(x[i], y[i]));
             }
         }
-        while let Some(cell) = self.stack.pop() {
-            for row in [cell - side, cell, cell + side] {
-                for neighbour in row - 1..=row + 1 {
-                    self.reach(neighbour);
+        let mut from = 0;
+        for _ in 0..FILL_REACH {
+            let to = self.reached.len();
+            for k in from..to {
+                let cell = self.reached[k];
+                for row in [cell - side, cell, cell + side] {
+                    for neighbour in row - 1..=row + 1 {
+                        self.reach(neighbour);
+                    }
                 }
             }
+            from = to;
         }
     }
 
     fn reach(&mut self, cell: usize) {
         if self.cells[cell] == Cell::Occupied {
             self.cells[cell] = Cell::Connected;
-            self.stack.push(cell);
+            self.reached.push(cell);
         }
     }
 
@@ -694,7 +708,7 @@ mod tests {
     }
 
     #[test]
-    fn person_cut_off_by_the_image_edge_is_filled_in() {
+    fn person_cut_off_by_the_image_edge_is_filled_in_beside_the_visible_part() {
         let mut scene = Scene::new();
         scene.floor();
         scene.wall_behind(4.0);
@@ -707,7 +721,24 @@ mod tests {
             .any(|(&u, &p)| p == Part::Person(1) && u < 0.0);
         assert!(outside);
         let frame = scene.paint(&[scene.instance(Part::Person(1), 0.0)], true);
-        scene.assert_all(&frame, Part::Person(1), 1);
+        let body: Vec<usize> = (0..frame.len)
+            .filter(|&i| scene.parts[i] == Part::Person(1) && scene.points[i][2] > 0.12)
+            .collect();
+        let (seen, unseen): (Vec<usize>, Vec<usize>) = body
+            .into_iter()
+            .partition(|&i| check_in_bounds(&frame.proj_u[i], &frame.proj_v[i]));
+        let is_near = |&&i: &&usize| {
+            let [x, y, _] = scene.points[i];
+            seen.iter().any(|&s| {
+                let [sx, sy, _] = scene.points[s];
+                (x - sx).abs() < 0.1 && (y - sy).abs() < 0.1
+            })
+        };
+        let near: Vec<usize> = unseen.iter().filter(is_near).copied().collect();
+        assert!(!near.is_empty());
+        for i in seen.into_iter().chain(near) {
+            assert_eq!((frame.vision_class[i], frame.instance_id[i]), (PERSON, 1));
+        }
         scene.assert_none(&frame, Part::Wall);
     }
 
@@ -786,6 +817,29 @@ mod tests {
         scene.assert_all(&frame, Part::Person(1), 1);
         scene.assert_none(&frame, Part::Chair);
         scene.assert_none(&frame, Part::Wall);
+    }
+
+    #[test]
+    fn filling_in_reaches_one_cell_from_the_core() {
+        let mut scene = Scene::new();
+        // Four columns 0.05 m from the centre in x and y, in four cells.
+        for (x, y) in [(2.45, 0.05), (2.45, -0.05), (2.55, 0.05), (2.55, -0.05)] {
+            scene.add(
+                Part::Person(1),
+                steps(0.3, 1.2, 0.05).map(move |z| [x, y, z]),
+            );
+        }
+        let instance = scene.instance(Part::Person(1), 0.0);
+        // One point in the middle of each of the next four cells.
+        let beside = [0.15, 0.25, 0.35, 0.45];
+        scene.add(Part::Chair, beside.map(|y| [2.55, y, 0.5]));
+        let frame = scene.paint(&[instance], true);
+        scene.assert_all(&frame, Part::Person(1), 1);
+        let labels: Vec<bool> = (0..frame.len)
+            .filter(|&i| scene.parts[i] == Part::Chair)
+            .map(|i| frame.vision_class[i] == PERSON)
+            .collect();
+        assert_eq!(labels, [true, false, false, false]);
     }
 
     #[test]

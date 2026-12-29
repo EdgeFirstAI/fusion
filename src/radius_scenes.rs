@@ -329,41 +329,34 @@ impl Cloud {
 mod tests {
     use super::*;
 
-    /// Paint `scene` and check the points labelled as a person on the person,
-    /// on the other objects and on the floor, each within 5% of the number
-    /// expected.
-    fn check(name: &str, scene: Scene, expected: [usize; 3]) {
+    /// Paint `scene` and check the points labelled as a person: `person` of
+    /// the person's, and at most `most` on the other objects and on the floor,
+    /// but no fewer than nine tenths of that.
+    fn check(name: &str, scene: Scene, person: usize, most: [usize; 2]) {
         let mut cloud = scene.cast();
         cloud.paint();
-        for (part, expected) in [Part::Person, Part::Other, Part::Floor]
-            .into_iter()
-            .zip(expected)
-        {
+        assert_eq!(cloud.people(Part::Person), person, "{name}");
+        for (part, most) in [Part::Other, Part::Floor].into_iter().zip(most) {
             let labelled = cloud.people(part);
             assert!(
-                labelled.abs_diff(expected) * 20 <= expected,
-                "{name}: {labelled} points of {part:?} labelled, expected {expected}"
+                labelled <= most && labelled * 10 >= most * 9,
+                "{name}: {labelled} points of {part:?} labelled, at most {most} expected"
             );
         }
     }
 
-    // The expected numbers count the visible points of each object that are
-    // 0.10 to 2.2 m above the floor transform's floor and within 0.5 m of a
-    // centre 0.147 m in front of the person's axis: the median of the visible
-    // half of a cylinder of radius 0.17 m.
-
     #[test]
     fn objects_a_step_away_from_a_person_are_not_labelled() {
-        check("chair", Scene::chair_beside(0.30), [1046, 0, 0]);
-        check("wall", Scene::wall_behind(0.30), [1046, 0, 0]);
+        check("chair", Scene::chair_beside(0.30), 1046, [0, 0]);
+        check("wall", Scene::wall_behind(0.30), 1046, [0, 0]);
     }
 
     #[test]
-    fn unlabelled_objects_that_touch_a_person_are_labelled_out_to_the_radius() {
-        check("chair", Scene::chair_beside(0.08), [1046, 578, 0]);
-        check("wall", Scene::wall_behind(0.10), [1046, 430, 0]);
-        check("doorway", Scene::doorway(), [1046, 630, 0]);
-        check("second person", Scene::second_person(), [1046, 900, 0]);
+    fn few_points_of_unlabelled_objects_that_touch_a_person_are_labelled() {
+        check("chair", Scene::chair_beside(0.08), 1046, [165, 0]);
+        check("wall", Scene::wall_behind(0.10), 1046, [90, 0]);
+        check("doorway", Scene::doorway(), 1046, [20, 0]);
+        check("second person", Scene::second_person(), 1046, [275, 0]);
     }
 
     #[test]
@@ -390,26 +383,26 @@ mod tests {
     }
 
     #[test]
-    fn a_floor_that_is_too_high_labels_the_floor_and_a_chair_a_step_away() {
+    fn a_floor_that_is_too_high_labels_the_floor_and_no_chair_a_step_away() {
         for error in [0.12, 0.475] {
             let scene = Scene::chair_beside(0.30).with_floor(FloorPose::TooHigh(error));
-            check("too high", scene, [1123, 151, 330]);
+            check("too high", scene, 1123, [0, 185]);
         }
         let scene = Scene::chair_beside(0.30).with_floor(FloorPose::TooHigh(0.05));
-        check("a little too high", scene, [1123, 0, 0]);
+        check("a little too high", scene, 1080, [0, 0]);
     }
 
     #[test]
-    fn a_floor_that_rises_labels_the_floor_and_a_chair_a_step_away() {
+    fn a_floor_that_rises_labels_the_floor_and_no_chair_a_step_away() {
         let scene = Scene::chair_beside(0.30).with_floor(FloorPose::Rising(2.5));
-        check("rising", scene, [1123, 151, 104]);
+        check("rising", scene, 1123, [0, 55]);
     }
 
     #[test]
     fn a_post_in_front_of_a_person_takes_the_label_beyond_the_radius() {
-        check("0.3 m", Scene::post_before(0.3), [248, 175, 0]);
-        check("0.6 m", Scene::post_before(0.6), [0, 243, 0]);
-        check("1.0 m", Scene::post_before(1.0), [0, 270, 0]);
+        check("0.3 m", Scene::post_before(0.3), 248, [180, 0]);
+        check("0.6 m", Scene::post_before(0.6), 0, [250, 0]);
+        check("1.0 m", Scene::post_before(1.0), 0, [280, 0]);
     }
 
     fn quantile(mut values: Vec<f32>, q: f32) -> f32 {
