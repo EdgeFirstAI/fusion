@@ -785,6 +785,7 @@ async fn fusion_turn(
         Err(e) => {
             warn!("{e}");
             stats.failed += 1;
+            stats.record_work(work_start.elapsed());
             return;
         }
     };
@@ -2502,27 +2503,32 @@ mod tests {
         rig.input.put(scan(0)).await.unwrap();
         rig.turn(&mut state).await;
         assert_eq!(counts(&state.stats), [1, 0, 1, 0]);
+        assert_eq!(state.stats.work_ns.len(), 1);
 
         for i in 1..5 {
             rig.input.put(scan(i)).await.unwrap();
         }
         rig.turn(&mut state).await;
         assert_eq!(counts(&state.stats), [5, 3, 2, 0]);
+        assert_eq!(state.stats.work_ns.len(), 2);
 
         rig.input.put(vec![0u8; 3]).await.unwrap();
         rig.turn(&mut state).await;
         assert_eq!(counts(&state.stats), [6, 3, 2, 1]);
+        assert_eq!(state.stats.work_ns.len(), 3);
 
         let info = rig.data.info.lock().await.take();
         rig.input.put(scan(5)).await.unwrap();
         rig.turn(&mut state).await;
         assert_eq!(counts(&state.stats), [7, 3, 2, 2]);
+        assert_eq!(state.stats.work_ns.len(), 4);
         *rig.data.info.lock().await = info;
 
         rig.input.put(scan(6)).await.unwrap();
         rig.session.close().await.unwrap();
         rig.turn(&mut state).await;
         assert_eq!(counts(&state.stats), [8, 3, 2, 3]);
+        assert_eq!(state.stats.work_ns.len(), 5);
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

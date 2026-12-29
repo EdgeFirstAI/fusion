@@ -343,7 +343,7 @@ Each fusion thread logs a line every `STATS_INTERVAL` seconds (`0` disables), pr
 | `grid_delta` | The same for paired grids (grid stamp minus point-cloud stamp). |
 | `wait` | Time spent waiting for a sample at or after the target: median, 95th percentile and maximum. |
 | `latency` | Receive time minus the point-cloud stamp (cube stamp on the cube and camera line): median, 95th percentile and maximum. |
-| `work` | Time from taking a point cloud to having published it, less its wait for `model/output`: median, 95th percentile and maximum. Point-cloud lines only. |
+| `work` | Time from taking a point cloud to having published it, or to its failure, less its wait for `model/output`: median, 95th percentile and maximum. It covers the `published` and `failed` point clouds, not the `skipped` ones. Point-cloud lines only. |
 
 The counters cover the interval since the last line. The delay summaries cover the last 256 samples of that interval. `skipped` counts the scans lost to long turns. A scan that arrives during a turn waits for the next one, and is `skipped` only when another scan arrives in the same turn.
 
