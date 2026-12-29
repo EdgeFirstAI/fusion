@@ -10,6 +10,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ### Added
 
 - `fusion/lidar` carries each source point's reflectivity in a `reflect` field (`UINT8`) after the existing fields, whose offsets and types are unchanged. The field is at offset 20 with a point step of 21 bytes, or at offset 16 with a point step of 17 bytes when a fusion model is configured. It is 0 for every point when the source cloud has no `UINT8` `reflect` field. `fusion/radar` is unchanged.
+- The point-cloud statistics lines count the scans `received`, `skipped`, `published` and `failed`, and summarise the `work` time per scan without the wait for `model/output`.
+- Every delay in the statistics lines has a 95th percentile, `p95`, between `p50` and `max`.
 
 ## [1.11.0] - 2026-12-13
 

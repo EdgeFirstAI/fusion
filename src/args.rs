@@ -147,7 +147,7 @@ pub struct Args {
     #[arg(long, env, default_value = "0.0", allow_hyphen_values = true)]
     pub lidar_time_offset: f32,
 
-    /// Seconds between pairing statistics log lines. 0 disables.
+    /// Seconds between statistics log lines. 0 disables.
     #[arg(long, env, default_value = "10.0", allow_hyphen_values = true)]
     pub stats_interval: f32,
 

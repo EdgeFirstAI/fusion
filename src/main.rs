@@ -343,9 +343,7 @@ async fn select_model(
 ) -> Option<Arc<Model<Vec<u8>>>> {
     let start = std::time::Instant::now();
     let selection = topic.select_nearest(target_ns, max_delta_ns, wait).await;
-    stats
-        .waited_ns
-        .record_ns(i64::try_from(start.elapsed().as_nanos()).unwrap_or(i64::MAX));
+    stats.record_wait(start.elapsed());
     match selection {
         Selection::Match { item, delta_ns } => {
             stats.paired += 1;
@@ -710,101 +708,145 @@ async fn fusion(
     ids
 }
 
-async fn fusion_loop(data: Mutexes, zenoh: ZenohCtx, args: &Args) {
-    if zenoh.pcd_sub.is_none() {
-        return;
+/// State a fusion thread keeps from one point cloud to the next.
+struct FusionState {
+    bins: Vec<Vec<Bin>>,
+    frame_index: u128,
+    timeout: DrainRecvTimeoutSettings,
+    point_tracker: ByteTrack,
+    stats: stats::PairStats,
+}
+
+impl FusionState {
+    fn new(args: &Args) -> Self {
+        let mut bins = Vec::new();
+        setup_bins(&mut bins, args);
+        Self {
+            bins,
+            frame_index: 0,
+            timeout: DrainRecvTimeoutSettings::default(),
+            point_tracker: ByteTrack::new_with_settings(ByteTrackSettings {
+                track_high_conf: 0.5,
+                track_extra_lifespan: args.track_extra_lifespan,
+                track_iou: args.track_iou,
+                track_update: args.track_update,
+            }),
+            stats: stats::PairStats::point_cloud(),
+        }
     }
+}
 
-    let mut bins = Vec::new();
-    let mut frame_index = 0;
-    let mut timeout = DrainRecvTimeoutSettings::default();
+async fn fusion_loop(data: Mutexes, zenoh: ZenohCtx, args: &Args) {
+    let Some(pcd_sub) = zenoh.pcd_sub.as_ref() else {
+        return;
+    };
 
-    let mut point_tracker = ByteTrack::new_with_settings(ByteTrackSettings {
-        track_high_conf: 0.5,
-        track_extra_lifespan: args.track_extra_lifespan,
-        track_iou: args.track_iou,
-        track_update: args.track_update,
-    });
-
-    setup_bins(&mut bins, args);
-
-    let mut stats = stats::PairStats::point_cloud();
+    let mut state = FusionState::new(args);
     let mut last_stats = std::time::Instant::now();
     let label = fusion_label(zenoh.source);
 
     loop {
         if args.stats_interval > 0.0 && last_stats.elapsed().as_secs_f32() >= args.stats_interval {
-            stats.log_and_reset(label);
+            state.stats.log_and_reset(label);
             last_stats = std::time::Instant::now();
         }
 
-        let msg = match drain_recv(zenoh.pcd_sub.as_ref().unwrap(), &mut timeout).await {
-            Some(v) => v,
-            None => {
-                continue;
-            }
-        };
-
-        let (header, mut frame, transform, cam_transform, cam_info) =
-            match load_data(&msg, &data).await {
-                Ok(v) => v,
-                Err(e) => {
-                    warn!("{e}");
-                    continue;
-                }
-            };
-
-        let latency_ns = i128::from(stamp::time_to_ns(stamp::now_stamp()))
-            - i128::from(stamp::time_to_ns(header.stamp));
-        stats
-            .latency_ns
-            .record_ns(latency_ns.clamp(i64::MIN.into(), i64::MAX.into()) as i64);
-
-        if args.max_model_age > 0.0 {
-            if let Some(received) = data.model_output.newest_received() {
-                let age = received.elapsed();
-                if age.as_secs_f32() > args.max_model_age {
-                    warn!(
-                        "Newest model output was received {:.0}ms ago (limit: {:.0}ms)",
-                        age.as_millis(),
-                        args.max_model_age * 1000.0
-                    );
-                }
-            }
-        }
-
-        let ids = fusion(
-            &mut frame,
-            transform,
-            cam_transform,
-            &cam_info,
-            args,
-            &data,
-            zenoh.source,
-            &header,
-            &mut stats,
-        )
-        .await;
-
-        publish(
-            &zenoh,
-            args,
-            &header,
-            &frame,
-            &ids,
-            &mut point_tracker,
-            &mut bins,
-            frame_index,
-        )
-        .await;
-
-        clear_bins(&mut bins, frame_index, args);
-        frame_index += 1;
-
-        args.tracy.then(frame_mark);
+        fusion_turn(pcd_sub, &data, &zenoh, args, &mut state).await;
     }
 }
 
+/// Wait for a point cloud, then process and publish the newest one received.
+/// Returns without a result when none arrives before the receive timeout.
+async fn fusion_turn(
+    pcd_sub: &Subscriber<FifoChannelHandler<Sample>>,
+    data: &Mutexes,
+    zenoh: &ZenohCtx,
+    args: &Args,
+    state: &mut FusionState,
+) {
+    let FusionState {
+        bins,
+        frame_index,
+        timeout,
+        point_tracker,
+        stats,
+    } = state;
+
+    let Some((msg, skipped)) = drain_recv(pcd_sub, timeout).await else {
+        return;
+    };
+    let work_start = std::time::Instant::now();
+    stats.received += skipped + 1;
+    stats.skipped += skipped;
+
+    let (header, mut frame, transform, cam_transform, cam_info) = match load_data(&msg, data).await
+    {
+        Ok(v) => v,
+        Err(e) => {
+            warn!("{e}");
+            stats.failed += 1;
+            return;
+        }
+    };
+
+    let latency_ns = i128::from(stamp::time_to_ns(stamp::now_stamp()))
+        - i128::from(stamp::time_to_ns(header.stamp));
+    stats
+        .latency_ns
+        .record_ns(latency_ns.clamp(i64::MIN.into(), i64::MAX.into()) as i64);
+
+    if args.max_model_age > 0.0 {
+        if let Some(received) = data.model_output.newest_received() {
+            let age = received.elapsed();
+            if age.as_secs_f32() > args.max_model_age {
+                warn!(
+                    "Newest model output was received {:.0}ms ago (limit: {:.0}ms)",
+                    age.as_millis(),
+                    args.max_model_age * 1000.0
+                );
+            }
+        }
+    }
+
+    let ids = fusion(
+        &mut frame,
+        transform,
+        cam_transform,
+        &cam_info,
+        args,
+        data,
+        zenoh.source,
+        &header,
+        stats,
+    )
+    .await;
+
+    let published = publish(
+        zenoh,
+        args,
+        &header,
+        &frame,
+        &ids,
+        point_tracker,
+        bins,
+        *frame_index,
+    )
+    .await;
+    if published {
+        stats.published += 1;
+    } else {
+        stats.failed += 1;
+    }
+
+    clear_bins(bins, *frame_index, args);
+    *frame_index += 1;
+    stats.record_work(work_start.elapsed());
+
+    args.tracy.then(frame_mark);
+}
+
+/// Publish the outputs of one point cloud. Returns false when the output cloud
+/// could not be published.
 #[instrument(skip_all)]
 #[allow(clippy::too_many_arguments)]
 async fn publish(
@@ -816,7 +858,7 @@ async fn publish(
     point_tracker: &mut ByteTrack,
     bins: &mut [Vec<Bin>],
     frame_index: u128,
-) {
+) -> bool {
     let publ_bbox = publish_bbox3d(zenoh.bbox_publ.as_ref(), zenoh.ts_id, header, frame, ids);
 
     let publ_output = publish_output(
@@ -839,25 +881,33 @@ async fn publish(
         ids,
     );
 
-    join!(publ_bbox, publ_output, publ_grid);
+    let ((), published, ()) = join!(publ_bbox, publ_output, publ_grid);
+    published
 }
 
-/// Publish with the Zenoh sample timestamp equal to the message stamp.
+/// Publish with the Zenoh sample timestamp equal to the message stamp. Returns
+/// false, after logging the error, when Zenoh does not accept the message.
 pub(crate) async fn put_stamped(
     publ: &Publisher<'_>,
     buf: ZBytes,
     enc: Encoding,
     ts_id: TimestampId,
     stamp: Time,
-) {
+) -> bool {
     match publ
         .put(buf)
         .encoding(enc)
         .timestamp(stamp::zenoh_timestamp(ts_id, stamp))
         .await
     {
-        Ok(_) => trace!("Message Sent on {:?}", publ.key_expr()),
-        Err(e) => error!("Message Error on {:?}: {:?}", publ.key_expr(), e),
+        Ok(_) => {
+            trace!("Message Sent on {:?}", publ.key_expr());
+            true
+        }
+        Err(e) => {
+            error!("Message Error on {:?}: {:?}", publ.key_expr(), e);
+            false
+        }
     }
 }
 
@@ -1330,6 +1380,8 @@ async fn publish_bbox3d(
     put_stamped(bbox_publ, buf_bbox, enc_bbox, ts_id, header.stamp).await;
 }
 
+/// Publish the output cloud. Returns false when the publication fails, and true
+/// when there is no publisher.
 #[instrument(skip_all)]
 async fn publish_output(
     publ: Option<&Publisher<'_>>,
@@ -1338,10 +1390,10 @@ async fn publish_output(
     header: &CloudHeader,
     source: PCDSource,
     has_fusion_model: bool,
-) {
+) -> bool {
     let publ = match publ {
         Some(p) => p,
-        None => return,
+        None => return true,
     };
     let pcd = if has_fusion_model {
         serialize_classes(frame, header, source)
@@ -1350,7 +1402,7 @@ async fn publish_output(
     };
     let buf = ZBytes::from(pcd.into_cdr());
     let enc = Encoding::APPLICATION_CDR.with_schema("sensor_msgs/msg/PointCloud2");
-    put_stamped(publ, buf, enc, ts_id, header.stamp).await;
+    put_stamped(publ, buf, enc, ts_id, header.stamp).await
 }
 
 #[instrument(skip_all)]
@@ -2111,20 +2163,21 @@ impl Default for DrainRecvTimeoutSettings {
 }
 
 /// If the receiver is empty, waits for the next message, otherwise returns the
-/// most recent message on this receiver. If the receiver times out or is
-/// closed, returns None
+/// most recent message on this receiver. The count is the number of older
+/// messages discarded. If the receiver times out or is closed, returns None
 async fn drain_recv(
     sub: &Subscriber<zenoh::handlers::FifoChannelHandler<Sample>>,
     timeout: &mut DrainRecvTimeoutSettings,
-) -> Option<Sample> {
-    if let Some(v) = sub.drain().last() {
-        Some(v)
+) -> Option<(Sample, u64)> {
+    let mut drained = 0;
+    if let Some(v) = sub.drain().inspect(|_| drained += 1).last() {
+        Some((v, drained - 1))
     } else {
         match sub.recv_timeout(timeout.curr_timeout) {
             Ok(v) => match v {
                 Some(v) => {
                     timeout.curr_timeout = timeout.initial_timeout;
-                    Some(v)
+                    Some((v, 0))
                 }
                 None => {
                     warn!(
@@ -2148,6 +2201,8 @@ async fn drain_recv(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use edgefirst_schemas::sensor_msgs::{point_field, PointFieldView};
+    use zenoh::Wait;
 
     fn centroid_tracker(track_extra_lifespan: f32) -> ByteTrack {
         ByteTrack::new_with_settings(ByteTrackSettings {
@@ -2322,6 +2377,198 @@ mod tests {
         }
     }
 
+    const SCAN_BASE_NS: u64 = 1_790_000_000_000_000_000;
+    const SCAN_PERIOD_NS: u64 = 100_000_000;
+
+    /// LiDAR cloud number `i`: `3 + i % 4` points with values unique to the
+    /// cloud and the point.
+    fn scan(i: u64) -> Vec<u8> {
+        let field = |name, offset, datatype| PointFieldView {
+            name,
+            offset,
+            datatype,
+            count: 1,
+        };
+        let points = 3 + i % 4;
+        let mut data = Vec::new();
+        for p in 0..points {
+            for v in [i as f32 + 1.0, p as f32, -(p as f32)] {
+                data.extend_from_slice(&v.to_le_bytes());
+            }
+            data.push((i * 7 + p) as u8);
+        }
+        PointCloud2::builder()
+            .stamp(stamp::ns_to_time(SCAN_BASE_NS + i * SCAN_PERIOD_NS))
+            .frame_id("lidar")
+            .height(1)
+            .width(points as u32)
+            .fields(&[
+                field("x", 0, point_field::FLOAT32),
+                field("y", 4, point_field::FLOAT32),
+                field("z", 8, point_field::FLOAT32),
+                field("reflect", 12, point_field::UINT8),
+            ])
+            .is_bigendian(false)
+            .point_step(13)
+            .row_step(data.len() as u32)
+            .data(&data)
+            .is_dense(true)
+            .build()
+            .unwrap()
+            .into_cdr()
+    }
+
+    /// The bytes of x, y, z and reflect of every point.
+    fn xyz_reflect(pcd: &PointCloud2<Vec<u8>>) -> Vec<Vec<u8>> {
+        let fields = pcd.fields();
+        let reflect = fields.iter().find(|f| f.name == "reflect").unwrap();
+        pcd.data()
+            .chunks_exact(pcd.point_step() as usize)
+            .map(|p| [&p[..12], &[p[reflect.offset as usize]]].concat())
+            .collect()
+    }
+
+    struct ScanRig {
+        session: Session,
+        input: Publisher<'static>,
+        output: Subscriber<FifoChannelHandler<Sample>>,
+        data: Mutexes,
+        zenoh: ZenohCtx,
+        args: Args,
+    }
+
+    async fn scan_rig(name: &str) -> ScanRig {
+        let session = local_session().await;
+        let (input_key, output_key) = (format!("test/{name}/in"), format!("test/{name}/out"));
+        let info = CameraInfo::builder()
+            .frame_id("camera")
+            .height(480)
+            .width(640)
+            .k([500.0, 0.0, 320.0, 0.0, 500.0, 240.0, 0.0, 0.0, 1.0])
+            .build()
+            .unwrap();
+        let mut args = Args::try_parse_from([
+            "edgefirst-fusion",
+            "--sync-wait",
+            "0.02",
+            "--max-model-age=0",
+        ])
+        .unwrap();
+        args.normalize();
+        ScanRig {
+            input: session.declare_publisher(input_key.clone()).await.unwrap(),
+            output: session
+                .declare_subscriber(output_key.clone())
+                .await
+                .unwrap(),
+            data: Mutexes {
+                model_output: Arc::new(SyncedTopic::new("model/output", 8)),
+                info: Arc::new(Mutex::new(Some(
+                    CameraInfo::from_cdr(info.into_cdr()).unwrap(),
+                ))),
+                tf_static: Arc::new(Mutex::new(HashMap::new())),
+                grid: Arc::new(SyncedTopic::new("fusion/grid", 4)),
+                model_info: Arc::new(Mutex::new(None)),
+            },
+            zenoh: ZenohCtx {
+                ts_id: stamp::timestamp_id(&session),
+                source: PCDSource::Lidar,
+                pcd_sub: Some(session.declare_subscriber(input_key).await.unwrap()),
+                output_publ: Some(session.declare_publisher(output_key).await.unwrap()),
+                grid_publ: None,
+                bbox_publ: None,
+            },
+            args,
+            session,
+        }
+    }
+
+    impl ScanRig {
+        async fn turn(&self, state: &mut FusionState) {
+            let sub = self.zenoh.pcd_sub.as_ref().unwrap();
+            fusion_turn(sub, &self.data, &self.zenoh, &self.args, state).await;
+        }
+    }
+
+    fn counts(stats: &stats::PairStats) -> [u64; 4] {
+        [stats.received, stats.skipped, stats.published, stats.failed]
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn each_received_scan_is_skipped_published_or_failed() {
+        let rig = scan_rig("counts").await;
+        let mut state = FusionState::new(&rig.args);
+
+        rig.input.put(scan(0)).await.unwrap();
+        rig.turn(&mut state).await;
+        assert_eq!(counts(&state.stats), [1, 0, 1, 0]);
+
+        for i in 1..5 {
+            rig.input.put(scan(i)).await.unwrap();
+        }
+        rig.turn(&mut state).await;
+        assert_eq!(counts(&state.stats), [5, 3, 2, 0]);
+
+        rig.input.put(vec![0u8; 3]).await.unwrap();
+        rig.turn(&mut state).await;
+        assert_eq!(counts(&state.stats), [6, 3, 2, 1]);
+
+        let info = rig.data.info.lock().await.take();
+        rig.input.put(scan(5)).await.unwrap();
+        rig.turn(&mut state).await;
+        assert_eq!(counts(&state.stats), [7, 3, 2, 2]);
+        *rig.data.info.lock().await = info;
+
+        rig.input.put(scan(6)).await.unwrap();
+        rig.session.close().await.unwrap();
+        rig.turn(&mut state).await;
+        assert_eq!(counts(&state.stats), [8, 3, 2, 3]);
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn counts_balance_and_clouds_are_intact_when_turns_stall() {
+        const SCANS: u64 = 100;
+        let rig = scan_rig("stall").await;
+        let mut state = FusionState::new(&rig.args);
+        // Older than every scan, so each turn waits for the full sync wait.
+        let model_stamp = stamp::ns_to_time(SCAN_BASE_NS - 1);
+        rig.data
+            .model_output
+            .push(model_stamp, model_with_stamp(model_stamp));
+
+        let session = rig.session.clone();
+        let key = rig.input.key_expr().clone();
+        let producer = std::thread::spawn(move || {
+            for i in 0..SCANS {
+                let payload = if i % 9 == 4 { vec![0u8; 3] } else { scan(i) };
+                session.put(&key, payload).wait().unwrap();
+                std::thread::sleep(Duration::from_millis(3));
+            }
+        });
+        while state.stats.received < SCANS {
+            rig.turn(&mut state).await;
+            let [received, skipped, published, failed] = counts(&state.stats);
+            assert_eq!(received, skipped + published + failed);
+        }
+        producer.join().unwrap();
+
+        let [received, skipped, published, _] = counts(&state.stats);
+        assert_eq!(received, SCANS);
+        assert!(skipped > 0 && published > 0);
+
+        let outputs: Vec<Sample> = rig.output.drain().collect();
+        assert_eq!(outputs.len() as u64, published);
+        for sample in outputs {
+            let out = PointCloud2::from_cdr(sample.payload().to_bytes().to_vec()).unwrap();
+            let i = (stamp::time_to_ns(out.stamp()) - SCAN_BASE_NS) / SCAN_PERIOD_NS;
+            let source = PointCloud2::from_cdr(scan(i)).unwrap();
+            assert_eq!(out.stamp(), source.stamp());
+            assert_eq!(out.frame_id(), source.frame_id());
+            assert_eq!((out.height(), out.width()), (1, source.width()));
+            assert_eq!(xyz_reflect(&out), xyz_reflect(&source));
+        }
+    }
+
     #[test]
     fn tf_msg_carries_given_stamp() {
         let stamp = Time {
@@ -2448,7 +2695,7 @@ mod tests {
         assert_eq!(stats.too_far, 0);
         assert_eq!(
             stats.grid_delta_ns.summary().unwrap(),
-            "grid_delta p50=-5.0ms max=5.0ms"
+            "grid_delta p50=-5.0ms p95=5.0ms max=5.0ms"
         );
         assert!(stats.warned_grid_too_far);
         assert!(!stats.warned_too_far);
