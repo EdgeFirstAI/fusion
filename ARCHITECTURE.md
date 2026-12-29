@@ -368,7 +368,7 @@ All messages use **ROS2 CDR (Common Data Representation)** serialization.
 | Topic | Type | Description |
 |-------|------|-------------|
 | `fusion/radar` | `sensor_msgs/PointCloud2` | Radar PCD with vision_class + instance_id fields |
-| `fusion/lidar` | `sensor_msgs/PointCloud2` | LiDAR PCD with vision_class + instance_id fields |
+| `fusion/lidar` | `sensor_msgs/PointCloud2` | LiDAR PCD with vision_class + instance_id + reflect fields |
 | `fusion/occupancy` | `sensor_msgs/PointCloud2` | Occupancy grid as point cloud |
 | `fusion/boxes3d` | `edgefirst_msgs/Detect` | 3D bounding boxes from clustered points |
 | `fusion/model_output` | `edgefirst_msgs/Mask` | Raw ML model grid output |
@@ -376,16 +376,27 @@ All messages use **ROS2 CDR (Common Data Representation)** serialization.
 
 ### Enriched Point Cloud Fields
 
-The fusion output adds classification fields to input point clouds. Each output cloud has the source cloud's stamp and frame, the same number of points in the same order, and `height` 1, so the class of source point `i` is output point `i`. When fusion falls behind it processes the newest source cloud and skips the others, so some source clouds have no output. Without a fusion model (late fusion), every message uses this layout:
+The fusion output adds classification fields to input point clouds. Each output cloud has the source cloud's stamp and frame, the same number of points in the same order, and `height` 1, so the class of source point `i` is output point `i`. When fusion falls behind it processes the newest source cloud and skips the others, so some source clouds have no output. Without a fusion model (late fusion), every message uses this layout, 21 bytes per point on `fusion/lidar` and 20 on `fusion/radar`:
 
-| Field | Type | Description |
-|-------|------|-------------|
-| `x`, `y`, `z` | FLOAT32 | 3D coordinates (unchanged from source, in the original sensor frame) |
-| `vision_class` | UINT16 | Index of the class in the model labels, 255 = no class |
-| `instance_id` | UINT16 | Instance identifier (0 = no instance) |
-| `track_id` | UINT32 | Track hash (0 = untracked) |
+| Field | Offset | Type | Description |
+|-------|--------|------|-------------|
+| `x`, `y`, `z` | 0, 4, 8 | FLOAT32 | 3D coordinates (unchanged from source, in the original sensor frame) |
+| `vision_class` | 12 | UINT16 | Index of the class in the model labels, 255 = no class |
+| `instance_id` | 14 | UINT16 | Instance identifier (0 = no instance) |
+| `track_id` | 16 | UINT32 | Track hash (0 = untracked) |
+| `reflect` | 20 | UINT8 | Reflectivity, `fusion/lidar` only |
 
-> **Note:** When a fusion model is configured (early/mid fusion), every message instead uses a 16-byte layout with fusion_class(u8), vision_class(u8), and instance_id(u16), and no `track_id`.
+When a fusion model is configured (early/mid fusion), every message instead uses this layout, 17 bytes per point on `fusion/lidar` and 16 on `fusion/radar`:
+
+| Field | Offset | Type | Description |
+|-------|--------|------|-------------|
+| `x`, `y`, `z` | 0, 4, 8 | FLOAT32 | 3D coordinates (unchanged from source, in the original sensor frame) |
+| `fusion_class` | 12 | UINT8 | Class from the fusion model |
+| `vision_class` | 13 | UINT8 | Index of the class in the model labels, 255 = no class |
+| `instance_id` | 14 | UINT16 | Instance identifier (0 = no instance) |
+| `reflect` | 16 | UINT8 | Reflectivity, `fusion/lidar` only |
+
+`reflect` is always present on `fusion/lidar`. It is the source point's `reflect` value, unchanged, when the source cloud has a `UINT8` field of that name with a count of 1, and 0 for every point otherwise. Its meaning depends on the sensor. Points are packed without padding, so consumers find fields by name and step through points by `point_step`.
 
 ---
 

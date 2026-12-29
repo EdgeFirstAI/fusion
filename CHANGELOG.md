@@ -7,6 +7,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+
+- `fusion/lidar` carries each source point's reflectivity in a `reflect` field (`UINT8`) after the existing fields, whose offsets and types are unchanged. The field is at offset 20 with a point step of 21 bytes, or at offset 16 with a point step of 17 bytes when a fusion model is configured. It is 0 for every point when the source cloud has no `UINT8` `reflect` field. `fusion/radar` is unchanged.
+
 ## [1.11.0] - 2026-12-13
 
 A fixed late-fusion point layout for consumers that join classes to LiDAR points by index, camera frames under the HAL format names, and dependency security updates.

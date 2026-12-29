@@ -6,8 +6,9 @@ use edgefirst_schemas::sensor_msgs::{point_field, PointCloud2, PointFieldView};
 use log::warn;
 use tracing::instrument;
 
+use crate::args::PCDSource;
 use crate::mask::UNCLASSIFIED;
-use crate::{FUSION_CLASS, INSTANCE_ID, TRACK_ID, VISION_CLASS};
+use crate::{FUSION_CLASS, INSTANCE_ID, REFLECT, TRACK_ID, VISION_CLASS};
 
 /// Owned timestamp and frame_id extracted from a buffer-backed PCD header.
 #[derive(Debug, Clone)]
@@ -24,6 +25,8 @@ pub struct FusionFrame {
     pub x: Vec<f32>,
     pub y: Vec<f32>,
     pub z: Vec<f32>,
+    // Reflectivity from input (0 if it has no UINT8 reflect field)
+    pub reflect: Vec<u8>,
     // Cluster IDs from input (empty if no clustering)
     pub cluster_id: Vec<u32>,
     // Projection results (filled by transform_and_project_points)
@@ -44,6 +47,7 @@ impl FusionFrame {
             x: Vec::with_capacity(capacity),
             y: Vec::with_capacity(capacity),
             z: Vec::with_capacity(capacity),
+            reflect: vec![0; capacity],
             cluster_id: Vec::new(),
             proj_u: Vec::new(),
             proj_v: Vec::new(),
@@ -66,6 +70,7 @@ struct FieldOffsets {
     y: usize,
     z: usize,
     cluster_id: Option<usize>,
+    reflect: Option<usize>,
 }
 
 /// Scan `PointCloud2.fields` once to find byte offsets for known fields.
@@ -75,6 +80,7 @@ fn resolve_offsets(fields: &[PointFieldView<'_>]) -> FieldOffsets {
         y: 4,
         z: 8,
         cluster_id: None,
+        reflect: None,
     };
     for f in fields {
         match f.name {
@@ -82,6 +88,9 @@ fn resolve_offsets(fields: &[PointFieldView<'_>]) -> FieldOffsets {
             "y" => offsets.y = f.offset as usize,
             "z" => offsets.z = f.offset as usize,
             "cluster_id" => offsets.cluster_id = Some(f.offset as usize),
+            REFLECT if f.datatype == point_field::UINT8 && f.count == 1 => {
+                offsets.reflect = Some(f.offset as usize)
+            }
             _ => {}
         }
     }
@@ -120,6 +129,9 @@ fn read_u32(data: &[u8], offset: usize, big_endian: bool) -> u32 {
 /// `row * width + col`. Rows start every `row_step` bytes; a `row_step`
 /// smaller than `width * point_step` is treated as `width * point_step`.
 ///
+/// `reflect` is read from a `UINT8` field of that name with a count of 1, and
+/// is 0 for every point when the cloud has no such field.
+///
 /// # Errors
 ///
 /// Returns an error when `point_step` is smaller than a field it must hold,
@@ -138,9 +150,10 @@ pub fn parse_pcd<B: AsRef<[u8]>>(pcd: &PointCloud2<B>) -> Result<FusionFrame, St
     let field_end = [offsets.x, offsets.y, offsets.z]
         .into_iter()
         .chain(offsets.cluster_id)
+        .map(|offset| offset + 4)
+        .chain(offsets.reflect.map(|offset| offset + 1))
         .max()
-        .unwrap_or(0)
-        + 4;
+        .unwrap_or(0);
     let n = width
         .checked_mul(height)
         .ok_or("point cloud width x height overflows")?;
@@ -180,6 +193,9 @@ pub fn parse_pcd<B: AsRef<[u8]>>(pcd: &PointCloud2<B>) -> Result<FusionFrame, St
         if let Some(cid_off) = offsets.cluster_id {
             frame.cluster_id.push(read_u32(data, base + cid_off, be));
         }
+        if let Some(reflect_off) = offsets.reflect {
+            frame.reflect[i] = data[base + reflect_off];
+        }
     }
     frame.len = n;
     Ok(frame)
@@ -216,12 +232,13 @@ fn build_pcd(
         .expect("valid PointCloud2")
 }
 
-/// Classes topic point layout: x(f32) y(f32) z(f32) fusion_class(u8)
-/// vision_class(u8) instance_id(u16) = 16 bytes/point
-const CLASSES_POINT_STEP: u32 = 16;
+/// Classes point layout: x(f32) y(f32) z(f32) fusion_class(u8)
+/// vision_class(u8) instance_id(u16) = 16 bytes/point, then reflect(u8) =
+/// 17 bytes/point for LiDAR.
+const CLASSES_POINT_STEP: usize = 16;
 
-/// Build the PointField descriptors for the classes topic.
-fn classes_fields() -> [PointFieldView<'static>; 6] {
+/// Build the PointField descriptors for the classes layout.
+fn classes_fields() -> [PointFieldView<'static>; 7] {
     [
         pf("x", 0, point_field::FLOAT32),
         pf("y", 4, point_field::FLOAT32),
@@ -229,14 +246,17 @@ fn classes_fields() -> [PointFieldView<'static>; 6] {
         pf(FUSION_CLASS, 12, point_field::UINT8),
         pf(VISION_CLASS, 13, point_field::UINT8),
         pf(INSTANCE_ID, 14, point_field::UINT16),
+        pf(REFLECT, 16, point_field::UINT8),
     ]
 }
 
 /// Late-fusion point layout: x(f32) y(f32) z(f32) vision_class(u16)
-/// instance_id(u16) track_id(u32) = 20 bytes/point
-const LATE_FUSION_POINT_STEP: u32 = 20;
+/// instance_id(u16) track_id(u32) = 20 bytes/point, then reflect(u8) =
+/// 21 bytes/point for LiDAR.
+const LATE_FUSION_POINT_STEP: usize = 20;
 
-fn late_fusion_fields() -> [PointFieldView<'static>; 6] {
+/// Build the PointField descriptors for the late-fusion layout.
+fn late_fusion_fields() -> [PointFieldView<'static>; 7] {
     [
         pf("x", 0, point_field::FLOAT32),
         pf("y", 4, point_field::FLOAT32),
@@ -244,63 +264,92 @@ fn late_fusion_fields() -> [PointFieldView<'static>; 6] {
         pf(VISION_CLASS, 12, point_field::UINT16),
         pf(INSTANCE_ID, 14, point_field::UINT16),
         pf(TRACK_ID, 16, point_field::UINT32),
+        pf(REFLECT, 20, point_field::UINT8),
     ]
 }
 
-/// Serialize late-fusion output: x y z vision_class(u16) instance_id(u16)
-/// track_id(u32), 20 bytes/point. `track_id` is 0 for untracked points.
-/// Used when no fusion model is active (no fusion_class field).
-#[instrument(skip_all)]
-pub fn serialize_late_fusion(frame: &FusionFrame, header: &CloudHeader) -> PointCloud2<Vec<u8>> {
-    let n = frame.len;
-    let step = LATE_FUSION_POINT_STEP as usize;
-    let mut data = vec![0u8; n * step];
+/// Serialize points whose last field is `reflect` at offset `reflect_offset`.
+/// Sources other than LiDAR omit that field and have a point step of
+/// `reflect_offset`. `write_point` fills the bytes before `reflect` of the
+/// point at the given index.
+fn serialize_points(
+    frame: &FusionFrame,
+    header: &CloudHeader,
+    source: PCDSource,
+    fields: &[PointFieldView<'_>],
+    reflect_offset: usize,
+    write_point: impl Fn(usize, &mut [u8]),
+) -> PointCloud2<Vec<u8>> {
+    let has_reflect = source == PCDSource::Lidar;
+    let (fields, step) = if has_reflect {
+        (fields, reflect_offset + 1)
+    } else {
+        (&fields[..fields.len() - 1], reflect_offset)
+    };
+    let mut data = vec![0u8; frame.len * step];
 
-    for i in 0..n {
-        let base = i * step;
-        data[base..base + 4].copy_from_slice(&frame.x[i].to_le_bytes());
-        data[base + 4..base + 8].copy_from_slice(&frame.y[i].to_le_bytes());
-        data[base + 8..base + 12].copy_from_slice(&frame.z[i].to_le_bytes());
-        data[base + 12..base + 14].copy_from_slice(&(frame.vision_class[i] as u16).to_le_bytes());
-        data[base + 14..base + 16].copy_from_slice(&frame.instance_id[i].to_le_bytes());
-        data[base + 16..base + 20].copy_from_slice(&frame.track_id[i].to_le_bytes());
+    for (i, point) in data.chunks_exact_mut(step).enumerate() {
+        write_point(i, point);
+        if has_reflect {
+            point[reflect_offset] = frame.reflect[i];
+        }
     }
 
-    build_pcd(
+    build_pcd(header, frame.len as u32, fields, step as u32, &data)
+}
+
+/// Serialize late-fusion output: x y z vision_class(u16) instance_id(u16)
+/// track_id(u32), 20 bytes/point, and for `PCDSource::Lidar` reflect(u8),
+/// 21 bytes/point. `track_id` is 0 for untracked points.
+/// Used when no fusion model is active (no fusion_class field).
+#[instrument(skip_all)]
+pub fn serialize_late_fusion(
+    frame: &FusionFrame,
+    header: &CloudHeader,
+    source: PCDSource,
+) -> PointCloud2<Vec<u8>> {
+    serialize_points(
+        frame,
         header,
-        n as u32,
+        source,
         &late_fusion_fields(),
         LATE_FUSION_POINT_STEP,
-        &data,
+        |i, point| {
+            point[0..4].copy_from_slice(&frame.x[i].to_le_bytes());
+            point[4..8].copy_from_slice(&frame.y[i].to_le_bytes());
+            point[8..12].copy_from_slice(&frame.z[i].to_le_bytes());
+            point[12..14].copy_from_slice(&(frame.vision_class[i] as u16).to_le_bytes());
+            point[14..16].copy_from_slice(&frame.instance_id[i].to_le_bytes());
+            point[16..20].copy_from_slice(&frame.track_id[i].to_le_bytes());
+        },
     )
 }
 
-/// Serialize xyzc (16 bytes/point) for fusion/classes.
+/// Serialize the output used when a fusion model is active.
 ///
 /// Layout per point: x(f32) y(f32) z(f32) fusion_class(u8) vision_class(u8)
-/// instance_id(u16)
+/// instance_id(u16), 16 bytes/point, and for `PCDSource::Lidar` reflect(u8),
+/// 17 bytes/point.
 #[instrument(skip_all)]
-pub fn serialize_classes(frame: &FusionFrame, header: &CloudHeader) -> PointCloud2<Vec<u8>> {
-    let n = frame.len;
-    let step = CLASSES_POINT_STEP as usize;
-    let mut data = vec![0u8; n * step];
-
-    for i in 0..n {
-        let base = i * step;
-        data[base..base + 4].copy_from_slice(&frame.x[i].to_le_bytes());
-        data[base + 4..base + 8].copy_from_slice(&frame.y[i].to_le_bytes());
-        data[base + 8..base + 12].copy_from_slice(&frame.z[i].to_le_bytes());
-        data[base + 12] = frame.fusion_class[i];
-        data[base + 13] = frame.vision_class[i];
-        data[base + 14..base + 16].copy_from_slice(&frame.instance_id[i].to_le_bytes());
-    }
-
-    build_pcd(
+pub fn serialize_classes(
+    frame: &FusionFrame,
+    header: &CloudHeader,
+    source: PCDSource,
+) -> PointCloud2<Vec<u8>> {
+    serialize_points(
+        frame,
         header,
-        n as u32,
+        source,
         &classes_fields(),
         CLASSES_POINT_STEP,
-        &data,
+        |i, point| {
+            point[0..4].copy_from_slice(&frame.x[i].to_le_bytes());
+            point[4..8].copy_from_slice(&frame.y[i].to_le_bytes());
+            point[8..12].copy_from_slice(&frame.z[i].to_le_bytes());
+            point[12] = frame.fusion_class[i];
+            point[13] = frame.vision_class[i];
+            point[14..16].copy_from_slice(&frame.instance_id[i].to_le_bytes());
+        },
     )
 }
 
@@ -533,7 +582,7 @@ mod tests {
         frame.len = 2;
 
         let header = test_header();
-        let pcd = serialize_classes(&frame, &header);
+        let pcd = serialize_classes(&frame, &header, PCDSource::Radar);
         let data = pcd.data();
 
         assert_eq!(pcd.point_step(), 16);
@@ -571,7 +620,7 @@ mod tests {
         frame.len = 2;
 
         let header = test_header();
-        let pcd = serialize_late_fusion(&frame, &header);
+        let pcd = serialize_late_fusion(&frame, &header, PCDSource::Radar);
         let data = pcd.data();
         let fields = pcd.fields();
 
@@ -616,16 +665,10 @@ mod tests {
         tracked.track_id = vec![0, 7, 0];
         tracked.len = 3;
 
-        let a = serialize_late_fusion(&untracked, &header);
-        let b = serialize_late_fusion(&tracked, &header);
+        let a = serialize_late_fusion(&untracked, &header, PCDSource::Radar);
+        let b = serialize_late_fusion(&tracked, &header, PCDSource::Radar);
 
         assert_eq!(a.point_step(), b.point_step());
-        let layout = |p: &PointCloud2<Vec<u8>>| {
-            p.fields()
-                .iter()
-                .map(|f| (f.name.to_string(), f.offset, f.datatype, f.count))
-                .collect::<Vec<_>>()
-        };
         assert_eq!(layout(&a), layout(&b));
         let data = a.data();
         for i in 0..3 {
@@ -665,5 +708,325 @@ mod tests {
         assert_eq!(buf[17], 5); // vision_class
         assert_eq!(u16::from_le_bytes(buf[18..20].try_into().unwrap()), 100);
         assert_eq!(u32::from_le_bytes(buf[20..24].try_into().unwrap()), 5555);
+    }
+
+    const POINTS: [(f32, f32, f32); 3] = [(1.0, -0.5, 0.25), (4.0, 5.0, 6.0), (-7.0, 8.5, -9.0)];
+
+    fn stamped_header() -> CloudHeader {
+        CloudHeader {
+            stamp: Time {
+                sec: 1_700_000_000,
+                nanosec: 123_456_789,
+            },
+            frame_id: "lidar".to_string(),
+        }
+    }
+
+    /// Build a PointCloud2 of `POINTS` with x, y, z, an optional cluster_id and
+    /// then `extra`, whose value for point `i` is the bytes `extra_data[i]`.
+    fn make_input_with_extra(
+        cluster_ids: Option<[u32; 3]>,
+        extra: (&'static str, u8, u32),
+        extra_data: [&[u8]; 3],
+    ) -> PointCloud2<Vec<u8>> {
+        let mut fields = vec![
+            pf("x", 0, point_field::FLOAT32),
+            pf("y", 4, point_field::FLOAT32),
+            pf("z", 8, point_field::FLOAT32),
+        ];
+        let mut step = 12;
+        if cluster_ids.is_some() {
+            fields.push(pf("cluster_id", 12, point_field::UINT32));
+            step = 16;
+        }
+        let (name, datatype, count) = extra;
+        fields.push(PointFieldView {
+            name,
+            offset: step,
+            datatype,
+            count,
+        });
+        step += extra_data[0].len() as u32;
+
+        let mut data = Vec::new();
+        for (i, (x, y, z)) in POINTS.iter().enumerate() {
+            for v in [x, y, z] {
+                data.extend_from_slice(&v.to_le_bytes());
+            }
+            if let Some(ids) = cluster_ids {
+                data.extend_from_slice(&ids[i].to_le_bytes());
+            }
+            data.extend_from_slice(extra_data[i]);
+        }
+        let built = build_pcd(&stamped_header(), 3, &fields, step, &data);
+        PointCloud2::from_cdr(built.into_cdr()).expect("PointCloud2 roundtrip")
+    }
+
+    fn make_reflect_input(cluster_ids: Option<[u32; 3]>) -> PointCloud2<Vec<u8>> {
+        make_input_with_extra(
+            cluster_ids,
+            ("reflect", point_field::UINT8, 1),
+            [&[0], &[128], &[255]],
+        )
+    }
+
+    /// Read the UINT8 field `reflect` of every point through its descriptor.
+    fn read_reflect(pcd: &PointCloud2<Vec<u8>>) -> Vec<u8> {
+        let fields = pcd.fields();
+        let field = fields
+            .iter()
+            .find(|f| f.name == "reflect")
+            .expect("reflect field");
+        assert_eq!(field.datatype, point_field::UINT8);
+        assert_eq!(field.count, 1);
+        let offset = field.offset as usize;
+        pcd.data()
+            .chunks_exact(pcd.point_step() as usize)
+            .map(|p| p[offset])
+            .collect()
+    }
+
+    fn layout(pcd: &PointCloud2<Vec<u8>>) -> Vec<(String, u32, u8, u32)> {
+        pcd.fields()
+            .iter()
+            .map(|f| (f.name.to_string(), f.offset, f.datatype, f.count))
+            .collect()
+    }
+
+    /// Fill the fusion results of a three-point frame with distinct values.
+    fn annotate(frame: &mut FusionFrame) {
+        frame.fusion_class = vec![2, 3, 4];
+        frame.vision_class = vec![0, 5, 255];
+        frame.instance_id = vec![3, 0x0102, 0];
+        frame.track_id = vec![7, 0xDEAD_BEEF, 0];
+    }
+
+    #[test]
+    fn lidar_reflect_matches_input_point_for_point() {
+        let header = stamped_header();
+        for cluster_ids in [None, Some([4, 0, 9])] {
+            let pcd = make_reflect_input(cluster_ids);
+            let frame = parse_pcd(&pcd).expect("valid point cloud");
+            assert_eq!(frame.reflect, vec![0, 128, 255]);
+            assert_eq!(frame.has_clusters(), cluster_ids.is_some());
+
+            let late = serialize_late_fusion(&frame, &header, PCDSource::Lidar);
+            let classes = serialize_classes(&frame, &header, PCDSource::Lidar);
+            assert_eq!(read_reflect(&late), vec![0, 128, 255]);
+            assert_eq!(read_reflect(&classes), vec![0, 128, 255]);
+        }
+    }
+
+    #[test]
+    fn reflect_is_read_from_each_padded_row() {
+        let (width, height, point_step, row_step) = (2usize, 2usize, 13usize, 32usize);
+        let mut data = vec![0xFFu8; height * row_step];
+        for i in 0..width * height {
+            let base = (i / width) * row_step + (i % width) * point_step;
+            data[base..base + 12].fill(0);
+            data[base + 12] = 10 + i as u8;
+        }
+        let built = PointCloud2::builder()
+            .stamp(Time { sec: 0, nanosec: 0 })
+            .frame_id("lidar")
+            .height(height as u32)
+            .width(width as u32)
+            .fields(&[
+                pf("x", 0, point_field::FLOAT32),
+                pf("y", 4, point_field::FLOAT32),
+                pf("z", 8, point_field::FLOAT32),
+                pf("reflect", 12, point_field::UINT8),
+            ])
+            .is_bigendian(false)
+            .point_step(point_step as u32)
+            .row_step(row_step as u32)
+            .data(&data)
+            .is_dense(true)
+            .build()
+            .expect("valid PointCloud2");
+        let pcd = PointCloud2::from_cdr(built.into_cdr()).expect("PointCloud2 roundtrip");
+
+        let frame = parse_pcd(&pcd).expect("valid point cloud");
+
+        assert_eq!(frame.reflect, vec![10, 11, 12, 13]);
+    }
+
+    #[test]
+    fn reflect_is_zero_without_a_single_uint8_field() {
+        let header = stamped_header();
+        let others = [
+            ("intensity", point_field::UINT8, 1, 1),
+            ("reflect", point_field::INT8, 1, 1),
+            ("reflect", point_field::UINT16, 1, 2),
+            ("reflect", point_field::UINT32, 1, 4),
+            ("reflect", point_field::FLOAT32, 1, 4),
+            ("reflect", point_field::UINT8, 2, 2),
+        ];
+        let mut inputs = vec![
+            make_input_pcd(&POINTS, None),
+            make_input_pcd(&POINTS, Some(&[4, 0, 9])),
+        ];
+        for (name, datatype, count, size) in others {
+            let value = &[0x42u8; 4][..size];
+            for cluster_ids in [None, Some([4, 0, 9])] {
+                inputs.push(make_input_with_extra(
+                    cluster_ids,
+                    (name, datatype, count),
+                    [value; 3],
+                ));
+            }
+        }
+
+        for pcd in inputs {
+            let frame = parse_pcd(&pcd).expect("valid point cloud");
+            assert_eq!(frame.reflect, vec![0; 3], "input {:?}", layout(&pcd));
+            let late = serialize_late_fusion(&frame, &header, PCDSource::Lidar);
+            let classes = serialize_classes(&frame, &header, PCDSource::Lidar);
+            assert_eq!(read_reflect(&late), vec![0; 3]);
+            assert_eq!(read_reflect(&classes), vec![0; 3]);
+        }
+    }
+
+    #[test]
+    fn parse_pcd_rejects_reflect_outside_point_step() {
+        let header = test_header();
+        let built = build_pcd(
+            &header,
+            2,
+            &[
+                pf("x", 0, point_field::FLOAT32),
+                pf("y", 4, point_field::FLOAT32),
+                pf("z", 8, point_field::FLOAT32),
+                pf("reflect", 12, point_field::UINT8),
+            ],
+            12,
+            &[0u8; 24],
+        );
+        let pcd = PointCloud2::from_cdr(built.into_cdr()).expect("PointCloud2 roundtrip");
+        assert!(parse_pcd(&pcd).is_err());
+    }
+
+    #[test]
+    fn radar_messages_have_no_reflect() {
+        let header = stamped_header();
+        let mut frame = parse_pcd(&make_reflect_input(Some([4, 0, 9]))).expect("valid point cloud");
+        annotate(&mut frame);
+
+        #[rustfmt::skip]
+        let late_data = [
+            0x00, 0x00, 0x80, 0x3F, 0x00, 0x00, 0x00, 0xBF, 0x00, 0x00, 0x80, 0x3E,
+            0x00, 0x00, 0x03, 0x00, 0x07, 0x00, 0x00, 0x00,
+            0x00, 0x00, 0x80, 0x40, 0x00, 0x00, 0xA0, 0x40, 0x00, 0x00, 0xC0, 0x40,
+            0x05, 0x00, 0x02, 0x01, 0xEF, 0xBE, 0xAD, 0xDE,
+            0x00, 0x00, 0xE0, 0xC0, 0x00, 0x00, 0x08, 0x41, 0x00, 0x00, 0x10, 0xC1,
+            0xFF, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+        ];
+        let late_fields = [
+            pf("x", 0, point_field::FLOAT32),
+            pf("y", 4, point_field::FLOAT32),
+            pf("z", 8, point_field::FLOAT32),
+            pf("vision_class", 12, point_field::UINT16),
+            pf("instance_id", 14, point_field::UINT16),
+            pf("track_id", 16, point_field::UINT32),
+        ];
+        assert_eq!(
+            serialize_late_fusion(&frame, &header, PCDSource::Radar).into_cdr(),
+            build_pcd(&header, 3, &late_fields, 20, &late_data).into_cdr()
+        );
+
+        #[rustfmt::skip]
+        let classes_data = [
+            0x00, 0x00, 0x80, 0x3F, 0x00, 0x00, 0x00, 0xBF, 0x00, 0x00, 0x80, 0x3E,
+            0x02, 0x00, 0x03, 0x00,
+            0x00, 0x00, 0x80, 0x40, 0x00, 0x00, 0xA0, 0x40, 0x00, 0x00, 0xC0, 0x40,
+            0x03, 0x05, 0x02, 0x01,
+            0x00, 0x00, 0xE0, 0xC0, 0x00, 0x00, 0x08, 0x41, 0x00, 0x00, 0x10, 0xC1,
+            0x04, 0xFF, 0x00, 0x00,
+        ];
+        let classes_fields = [
+            pf("x", 0, point_field::FLOAT32),
+            pf("y", 4, point_field::FLOAT32),
+            pf("z", 8, point_field::FLOAT32),
+            pf("fusion_class", 12, point_field::UINT8),
+            pf("vision_class", 13, point_field::UINT8),
+            pf("instance_id", 14, point_field::UINT16),
+        ];
+        assert_eq!(
+            serialize_classes(&frame, &header, PCDSource::Radar).into_cdr(),
+            build_pcd(&header, 3, &classes_fields, 16, &classes_data).into_cdr()
+        );
+    }
+
+    #[test]
+    fn lidar_appends_reflect_after_the_radar_layout() {
+        let header = stamped_header();
+        let mut frame = parse_pcd(&make_reflect_input(None)).expect("valid point cloud");
+        annotate(&mut frame);
+
+        type Serialize = fn(&FusionFrame, &CloudHeader, PCDSource) -> PointCloud2<Vec<u8>>;
+        let cases: [(Serialize, usize); 2] = [(serialize_late_fusion, 20), (serialize_classes, 16)];
+        for (serialize, offset) in cases {
+            let radar = serialize(&frame, &header, PCDSource::Radar);
+            let lidar = serialize(&frame, &header, PCDSource::Lidar);
+
+            let mut fields = layout(&radar);
+            fields.push(("reflect".to_string(), offset as u32, point_field::UINT8, 1));
+            assert_eq!(layout(&lidar), fields);
+            assert_eq!(lidar.point_step() as usize, offset + 1);
+            assert_eq!((lidar.height(), lidar.width()), (1, 3));
+            assert_eq!(lidar.row_step() as usize, 3 * (offset + 1));
+            assert_eq!(lidar.data().len(), 3 * (offset + 1));
+            assert_eq!(lidar.stamp(), header.stamp);
+            assert_eq!(lidar.frame_id(), "lidar");
+            for (a, b) in radar
+                .data()
+                .chunks_exact(offset)
+                .zip(lidar.data().chunks_exact(offset + 1))
+            {
+                assert_eq!(a, &b[..offset]);
+            }
+        }
+    }
+
+    #[test]
+    fn lidar_point_bytes() {
+        let mut frame = FusionFrame::new(1);
+        frame.x = vec![1.0];
+        frame.y = vec![-0.5];
+        frame.z = vec![0.25];
+        frame.fusion_class = vec![2];
+        frame.vision_class = vec![0];
+        frame.instance_id = vec![3];
+        frame.track_id = vec![7];
+        frame.reflect = vec![128];
+        frame.len = 1;
+        let header = stamped_header();
+
+        #[rustfmt::skip]
+        assert_eq!(
+            serialize_late_fusion(&frame, &header, PCDSource::Lidar).data(),
+            [
+                0x00, 0x00, 0x80, 0x3F,
+                0x00, 0x00, 0x00, 0xBF,
+                0x00, 0x00, 0x80, 0x3E,
+                0x00, 0x00,
+                0x03, 0x00,
+                0x07, 0x00, 0x00, 0x00,
+                0x80,
+            ]
+        );
+        #[rustfmt::skip]
+        assert_eq!(
+            serialize_classes(&frame, &header, PCDSource::Lidar).data(),
+            [
+                0x00, 0x00, 0x80, 0x3F,
+                0x00, 0x00, 0x00, 0xBF,
+                0x00, 0x00, 0x80, 0x3E,
+                0x02,
+                0x00,
+                0x03, 0x00,
+                0x80,
+            ]
+        );
     }
 }

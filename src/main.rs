@@ -71,6 +71,7 @@ type LoadedFrame = (
 
 const FUSION_CLASS: &str = "fusion_class";
 const INSTANCE_ID: &str = "instance_id";
+const REFLECT: &str = "reflect";
 const TRACK_ID: &str = "track_id";
 const VISION_CLASS: &str = "vision_class";
 const MAX_CLASSIFICATION_DISTANCE: f32 = 2.0;
@@ -823,6 +824,7 @@ async fn publish(
         zenoh.ts_id,
         frame,
         header,
+        zenoh.source,
         args.has_fusion_model(),
     );
 
@@ -1334,6 +1336,7 @@ async fn publish_output(
     ts_id: TimestampId,
     frame: &FusionFrame,
     header: &CloudHeader,
+    source: PCDSource,
     has_fusion_model: bool,
 ) {
     let publ = match publ {
@@ -1341,9 +1344,9 @@ async fn publish_output(
         None => return,
     };
     let pcd = if has_fusion_model {
-        serialize_classes(frame, header)
+        serialize_classes(frame, header, source)
     } else {
-        serialize_late_fusion(frame, header)
+        serialize_late_fusion(frame, header, source)
     };
     let buf = ZBytes::from(pcd.into_cdr());
     let enc = Encoding::APPLICATION_CDR.with_schema("sensor_msgs/msg/PointCloud2");
@@ -1975,6 +1978,7 @@ fn find_marked_bins(bins: &[Vec<Bin>], frame_index: u128, args: &Args) -> Fusion
                     grid_frame.x.push(x);
                     grid_frame.y.push(y);
                     grid_frame.z.push(0.0);
+                    grid_frame.reflect.push(0);
                     grid_frame.vision_class.push(vision);
                     grid_frame.fusion_class.push(fusion);
                     grid_frame.instance_id.push(0);
