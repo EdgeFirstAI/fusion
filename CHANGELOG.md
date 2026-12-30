@@ -22,9 +22,6 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - On `fusion/lidar`, a detection box or per-box mask of a class with a radius labels the points within that radius of the object's centre instead of every point or cluster it covers. With a recent floor transform, floor points are left out and points next to the detected ones that no detection labelled are included.
 - On `fusion/lidar`, a point or cluster covered by detections of a class with a radius and of another class takes the other class, unless the point is within the radius and in the first detection's own box or mask.
 - Full-frame segmentation masks, `fusion/radar`, `fusion/boxes3d` and `fusion/occupancy` are not affected by `CLASS_RADIUS`.
-
-### Changed
-
 - Each Zenoh link queues up to 16 batches for `fusion/lidar`, `fusion/radar` and the other output topics instead of 2, so fewer output clouds are dropped when the CPU is busy. Messages are still dropped when the queue stays full.
 
 ## [1.11.0] - 2026-12-13
