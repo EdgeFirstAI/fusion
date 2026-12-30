@@ -414,6 +414,10 @@ All messages use **ROS2 CDR (Common Data Representation)** serialization.
 | `fusion/model_output` | `edgefirst_msgs/Mask` | Raw ML model grid output |
 | `fusion/model_output/tracked` | `edgefirst_msgs/Mask` | Tracked ML model grid (with `--track`) |
 
+### Send Queue
+
+Every output topic is published at Zenoh's `Data` priority with `Drop` congestion control. Each subscriber's link queues up to 16 Zenoh batches of at most 64 KiB at that priority, set in the Zenoh `Config` built by `args.rs`; the other priorities keep Zenoh's default of 2. A message larger than a batch is sent as fragments, one batch each: a `fusion/lidar` cloud of 28,000 points at 21 bytes takes 9. A message that needs more than 16 is still sent, but waits for the link to drain while it is queued. When a link's queue is full and does not drain in time, Zenoh drops the message for that link only, without an error. Batches are allocated when first used, up to 1 MiB a link.
+
 ### Enriched Point Cloud Fields
 
 The fusion output adds classification fields to input point clouds. Each output cloud has the source cloud's stamp and frame, the same number of points in the same order, and `height` 1, so the class of source point `i` is output point `i`. When fusion falls behind it processes the newest source cloud and skips the others, so some source clouds have no output. Without a fusion model (late fusion), every message uses this layout, 21 bytes per point on `fusion/lidar` and 20 on `fusion/radar`:
