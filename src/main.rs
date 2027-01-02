@@ -65,13 +65,12 @@ const BASE_FOOTPRINT_FRAME_ID: &str = "base_footprint";
 
 type SharedModelOutput = Arc<SyncedTopic<Model<Vec<u8>>>>;
 
-/// Data loaded from a single point cloud frame: the cloud header, parsed frame,
-/// sensor-to-base transform, camera-to-base transform, and camera intrinsics.
 /// The model's labels by class index, if any were received.
 type SharedLabels = Arc<std::sync::Mutex<Option<Arc<[String]>>>>;
 
-/// A point cloud, the transforms from `base_link` to its sensor, or `None` when
-/// unknown, and to the camera, and the camera's calibration.
+/// Data loaded from a single point cloud frame: the cloud header, parsed frame,
+/// sensor-to-base transform or `None` when it is unknown, camera-to-base
+/// transform, and camera intrinsics.
 type LoadedFrame = (
     CloudHeader,
     FusionFrame,
@@ -3836,9 +3835,16 @@ mod tests {
             .unwrap()
             .block_on(local_session());
         let labels = SharedLabels::default();
+        let (entered, callback) = std::sync::mpsc::channel();
         let _sub = session
             .declare_subscriber("test/labels/info")
-            .callback_mut(model_labels_callback(labels.clone()))
+            .callback_mut({
+                let mut keep = model_labels_callback(labels.clone());
+                move |sample| {
+                    entered.send(()).unwrap();
+                    keep(sample);
+                }
+            })
             .wait()
             .unwrap();
         let info = ModelInfo::builder()
@@ -3852,7 +3858,8 @@ mod tests {
             session.put("test/labels/info", info).wait().unwrap();
             session
         });
-        std::thread::sleep(Duration::from_millis(100));
+        callback.recv_timeout(Duration::from_secs(10)).unwrap();
+        std::thread::sleep(Duration::from_millis(50));
         drop(reader);
         let _session = sender.join().unwrap();
 
