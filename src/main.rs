@@ -21,7 +21,7 @@ use radius::{ClassRadii, Floor, Instance, RadiusPainter, RadiusTable, Region, Sh
 use std::{
     collections::HashMap,
     hash::Hash,
-    sync::Arc,
+    sync::{Arc, PoisonError},
     thread::{self, JoinHandle},
     time::{Duration, Instant},
 };
@@ -469,7 +469,7 @@ fn model_labels_callback(labels: SharedLabels) -> impl FnMut(Sample) {
             }
         };
         let new = info.labels().into_iter().map(str::to_string).collect();
-        *labels.lock().unwrap_or_else(|e| e.into_inner()) = Some(new);
+        *labels.lock().unwrap_or_else(PoisonError::into_inner) = Some(new);
     }
 }
 
@@ -513,7 +513,7 @@ fn floor_callback(floor: SharedFloor) -> impl FnMut(Sample) {
             return;
         }
         if let Some(new) = Floor::new(&msg.transform(), received) {
-            *floor.lock().unwrap_or_else(|e| e.into_inner()) = Some(new);
+            *floor.lock().unwrap_or_else(PoisonError::into_inner) = Some(new);
         }
     }
 }
@@ -731,7 +731,7 @@ async fn fusion(
     let labels = data
         .model_info
         .lock()
-        .unwrap_or_else(|e| e.into_inner())
+        .unwrap_or_else(PoisonError::into_inner)
         .clone();
     let labels = labels.as_deref();
     let radii = match source {
@@ -823,7 +823,7 @@ impl RadiusLimiter {
         };
         let floor = floor
             .lock()
-            .unwrap_or_else(|e| e.into_inner())
+            .unwrap_or_else(PoisonError::into_inner)
             .filter(|f| f.is_usable(now));
         if self.note_floor(floor.is_some()) {
             match floor {
@@ -3827,14 +3827,16 @@ mod tests {
         cloud
     }
 
-    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-    async fn model_labels_received_while_they_are_read_are_kept() {
-        let session = local_session().await;
+    #[test]
+    fn model_labels_received_while_they_are_read_are_kept() {
+        let session = tokio::runtime::Runtime::new()
+            .unwrap()
+            .block_on(local_session());
         let labels = SharedLabels::default();
         let _sub = session
             .declare_subscriber("test/labels/info")
             .callback_mut(model_labels_callback(labels.clone()))
-            .await
+            .wait()
             .unwrap();
         let info = ModelInfo::builder()
             .labels(&PERSON_AND_CHAIR)
