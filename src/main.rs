@@ -1470,41 +1470,103 @@ const MASK_EDGE_TOLERANCE: f32 = 0.02;
 /// this from the median depth of the instance are removed.
 const MAX_INSTANCE_DEPTH_SPREAD: f32 = 1.0;
 
+/// The box masks that hold a point.
+struct MaskHit {
+    /// Class, instance and track from the best mask of a class that is not in
+    /// the radius table, or [`NO_LABEL`].
+    label: (u8, u16, u32),
+    /// Whether the best mask of any class is of one in the radius table, or
+    /// `None` when no mask holds the point.
+    in_radii: Option<bool>,
+}
+
+const NO_LABEL: (u8, u16, u32) = (UNCLASSIFIED, 0, 0);
+
 /// Look up the best (highest-confidence) box mask hit for a point at (u,v)
-/// in normalized image coordinates, leaving out the classes in `radii`.
-/// Returns (class, instance, track).
+/// in normalized image coordinates.
 fn lookup_point_in_masks(
     u: f32,
     v: f32,
     prepared: &[Arc<PreparedBoxMask>],
     radii: &RadiusTable,
-) -> (u8, u16, u32) {
-    let mut best_score = 0u8;
-    let mut best = (UNCLASSIFIED, 0u16, 0u32);
+) -> MaskHit {
+    let (mut best_score, mut top_score) = (0u8, 0u8);
+    let mut hit = MaskHit {
+        label: NO_LABEL,
+        in_radii: None,
+    };
     for bm in prepared {
         let Some(val) = bm.value_at(u, v) else {
             continue;
         };
         if bm.argmaxed {
             // Argmaxed: val is a class index. First hit wins.
-            if val != UNCLASSIFIED && !radii.contains(val) {
-                return (val, bm.instance_id, bm.track_id);
+            if val == UNCLASSIFIED {
+                continue;
             }
-            continue;
-        } else {
+            let in_radii = radii.contains(val);
+            if top_score < u8::MAX {
+                top_score = u8::MAX;
+                hit.in_radii = Some(in_radii);
+            }
+            if !in_radii {
+                hit.label = (val, bm.instance_id, bm.track_id);
+                return hit;
+            }
+        } else if val >= MASK_THRESHOLD {
             // Single-channel confidence: pick highest above threshold.
-            if val >= MASK_THRESHOLD && val > best_score && !radii.contains(bm.class_idx) {
+            let in_radii = radii.contains(bm.class_idx);
+            if val > top_score {
+                top_score = val;
+                hit.in_radii = Some(in_radii);
+            }
+            if !in_radii && val > best_score {
                 best_score = val;
-                best = (bm.class_idx, bm.instance_id, bm.track_id);
+                hit.label = (bm.class_idx, bm.instance_id, bm.track_id);
             }
         }
     }
-    best
+    hit
+}
+
+/// Look up a point in the image, then the points [`MASK_EDGE_TOLERANCE`]
+/// around it, until one has a label.
+fn lookup_point_near_masks(
+    u: f32,
+    v: f32,
+    prepared: &[Arc<PreparedBoxMask>],
+    radii: &RadiusTable,
+) -> MaskHit {
+    let mut near = MaskHit {
+        label: NO_LABEL,
+        in_radii: None,
+    };
+    let around = EDGE_OFFSETS.iter().map(|&(sin_a, cos_a)| {
+        (
+            u + MASK_EDGE_TOLERANCE * sin_a,
+            v + MASK_EDGE_TOLERANCE * cos_a,
+        )
+    });
+    for (u, v) in std::iter::once((u, v)).chain(around) {
+        if !check_in_bounds(&u, &v) {
+            continue;
+        }
+        let hit = lookup_point_in_masks(u, v, prepared, radii);
+        near.in_radii = near.in_radii.or(hit.in_radii);
+        if hit.label.0 != UNCLASSIFIED {
+            near.label = hit.label;
+            break;
+        }
+    }
+    near
 }
 
 /// Remove outlier points from each instance based on depth. Points farther
 /// than MAX_INSTANCE_DEPTH_SPREAD from the median depth are reset to unclassified.
-fn filter_depth_outliers(frame: &mut FusionFrame) {
+///
+/// Points marked in `shared`, which has one value per point, do not count
+/// towards the median unless the instance has no others.
+fn filter_depth_outliers(frame: &mut FusionFrame, shared: &[bool]) {
     let n = frame.len;
 
     // Pre-compute all depths in a single SIMD-accelerated pass
@@ -1524,7 +1586,11 @@ fn filter_depth_outliers(frame: &mut FusionFrame) {
             continue;
         }
         // Gather pre-computed depths and find median
-        let mut depths: Vec<f32> = indices.iter().map(|&i| all_depths[i]).collect();
+        let own = indices.iter().filter(|&&i| !shared[i]);
+        let mut depths: Vec<f32> = own.map(|&i| all_depths[i]).collect();
+        if depths.is_empty() {
+            depths.extend(indices.iter().map(|&i| all_depths[i]));
+        }
         depths.sort_unstable_by(|a, b| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal));
         let median = depths[depths.len() / 2];
 
@@ -1560,68 +1626,62 @@ fn boxed_mask_fusion_no_cluster(
     prepared: &[Arc<PreparedBoxMask>],
     radii: &RadiusTable,
 ) {
-    let n = frame.len;
-
-    for i in 0..n {
-        let u = frame.proj_u[i];
-        let v = frame.proj_v[i];
-        if !check_in_bounds(&u, &v) {
-            continue;
-        }
-        let (cls, inst, trk) = lookup_point_in_masks(u, v, prepared, radii);
-        if cls != UNCLASSIFIED {
-            frame.vision_class[i] = cls;
-            frame.instance_id[i] = inst;
-            frame.track_id[i] = trk;
+    let mut shared = vec![false; frame.len];
+    for (i, shared) in shared.iter_mut().enumerate() {
+        let hit = lookup_point_near_masks(frame.proj_u[i], frame.proj_v[i], prepared, radii);
+        if hit.label.0 != UNCLASSIFIED {
+            (
+                frame.vision_class[i],
+                frame.instance_id[i],
+                frame.track_id[i],
+            ) = hit.label;
+            *shared = hit.in_radii == Some(true);
         }
     }
 
-    // Edge tolerance: check 8 surrounding points for unclassified pixels
-    for i in 0..n {
-        if frame.vision_class[i] != UNCLASSIFIED {
-            continue;
-        }
-        let u = frame.proj_u[i];
-        let v = frame.proj_v[i];
-        for &(sin_a, cos_a) in &EDGE_OFFSETS {
-            let nu = u + MASK_EDGE_TOLERANCE * sin_a;
-            let nv = v + MASK_EDGE_TOLERANCE * cos_a;
-            if !check_in_bounds(&nu, &nv) {
-                continue;
-            }
-            let (cls, inst, trk) = lookup_point_in_masks(nu, nv, prepared, radii);
-            if cls != UNCLASSIFIED {
-                frame.vision_class[i] = cls;
-                frame.instance_id[i] = inst;
-                frame.track_id[i] = trk;
-                break;
-            }
-        }
-    }
-
-    filter_depth_outliers(frame);
+    filter_depth_outliers(frame, &shared);
 }
 
+/// Label each cluster from the masks that hold its points. The points a class in
+/// `radii` holds over the others are shared, and so are those in no mask when
+/// such classes hold more of the cluster than the others do.
 fn boxed_mask_fusion_clustered(
     frame: &mut FusionFrame,
     prepared: &[Arc<PreparedBoxMask>],
     clusters: &HashMap<u32, Vec<usize>>,
     radii: &RadiusTable,
 ) {
+    let mut shared = vec![false; frame.len];
+    let mut outside = Vec::new();
     for point_indices in clusters.values() {
         // Majority vote on instance_id among projected pixels in this cluster
         let mut votes: HashMap<u16, (u8, u32, usize)> = HashMap::new();
+        let (mut in_radii, mut others) = (0, 0);
+        outside.clear();
         for &idx in point_indices {
             let u = frame.proj_u[idx];
             let v = frame.proj_v[idx];
             if !check_in_bounds(&u, &v) {
+                outside.push(idx);
                 continue;
             }
-            let (cls, inst, trk) = lookup_point_in_masks(u, v, prepared, radii);
+            let hit = lookup_point_in_masks(u, v, prepared, radii);
+            match hit.in_radii {
+                None => outside.push(idx),
+                Some(false) => others += 1,
+                Some(true) => {
+                    in_radii += 1;
+                    shared[idx] = true;
+                }
+            }
+            let (cls, inst, trk) = hit.label;
             if cls != UNCLASSIFIED {
                 let entry = votes.entry(inst).or_insert((cls, trk, 0));
                 entry.2 += 1;
             }
+        }
+        if in_radii > others {
+            outside.iter().for_each(|&idx| shared[idx] = true);
         }
         // Pick the instance with the most votes
         if let Some((&best_inst, &(best_class, best_track, _))) =
@@ -1635,7 +1695,7 @@ fn boxed_mask_fusion_clustered(
         }
     }
 
-    filter_depth_outliers(frame);
+    filter_depth_outliers(frame, &shared);
 }
 
 fn get_fusion_class(
@@ -3610,6 +3670,67 @@ mod tests {
                 if cluster_ids != Some(&noise[..]) && masks.is_empty() {
                     assert_eq!(frame.vision_class[12..], [1; 6]);
                     assert_eq!(frame.instance_id[12..], [2; 6]);
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn chair_behind_a_person_keeps_its_points_when_their_masks_overlap() {
+        let labels = PERSON_AND_CHAIR.map(str::to_string);
+        let boxes = [
+            make_box(0.4, 0.5, 0.2, 0.6, "person", "p"),
+            make_box(0.55, 0.5, 0.5, 0.6, "chair", "c"),
+        ];
+        let (person, chair) = ([255u8; 4], [200u8; 4]);
+        let masks = [
+            mask_view(2, 2, 1, "", &person, true),
+            mask_view(2, 2, 1, "", &chair, true),
+        ];
+        let model = make_model(&boxes, &masks);
+        // Eight more points of the person project below both masks.
+        let proj: Vec<[f32; 2]> = (0..12)
+            .map(|k| [0.4, 0.3 + k as f32 * 0.03])
+            .chain((0..6).map(|k| [0.65 + k as f32 * 0.02, 0.5]))
+            .chain((0..8).map(|_| [0.4, 0.95]))
+            .collect();
+        let apart = [vec![1; 12], vec![2; 6], vec![1; 8]].concat();
+        let together = [1; 26];
+        for depth in [2.8, 3.2, 4.0] {
+            for (cluster_ids, without) in [
+                (None, [1; 6]),
+                (Some(&apart[..]), [1; 6]),
+                (Some(&together[..]), [UNCLASSIFIED; 6]),
+            ] {
+                let points: Vec<_> = (0..12)
+                    .map(|k| (2.0, 0.0, k as f32 * 0.05))
+                    .chain((0..6).map(|k| (depth, -0.5 - k as f32 * 0.05, 0.3)))
+                    .chain((0..8).map(|k| (2.0, 0.0, -0.05 * k as f32)))
+                    .collect();
+                let paint = |radii: &RadiusTable| {
+                    let mut frame = make_frame_with_proj(&points, cluster_ids, &proj);
+                    let ids = get_cluster_ids(&frame);
+                    let instances = get_vision_class_and_instance(
+                        &mut frame,
+                        Some(&model),
+                        &ids,
+                        Some(&labels),
+                        -1,
+                        radii,
+                        false,
+                    );
+                    paint_people(&mut frame, &instances);
+                    frame
+                };
+                let case = format!("{depth} m, {cluster_ids:?}");
+                let frame = paint(&person_radius());
+                assert_eq!(frame.vision_class[..12], [0; 12], "{case}");
+                assert_eq!(frame.instance_id[..12], [1; 12], "{case}");
+                assert_eq!(frame.vision_class[12..18], [1; 6], "{case}");
+                assert_eq!(frame.instance_id[12..18], [2; 6], "{case}");
+                if depth > 3.0 {
+                    let frame = paint(&RadiusTable::NONE);
+                    assert_eq!(frame.vision_class[12..18], without, "{case}");
                 }
             }
         }

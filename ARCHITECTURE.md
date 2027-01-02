@@ -162,7 +162,7 @@ graph TD
 
 `CLASS_RADIUS` gives some classes a radius. On `fusion/lidar`, a detection of such a class labels the points of the object and not the background its box or mask covers. The rule applies to detection boxes and per-box masks. A full-frame segmentation mask, and radar, are not affected.
 
-Detections of the other classes are painted first, by the clustered or per-point mode above. Then each detection of a class with a radius is worked out from its own box or mask, regardless of the others and of clusters, and painted over the result:
+Detections of the other classes are painted first, by the clustered or per-point mode above. With per-box masks, points more than 1 m from the median depth of their instance are left unlabelled in this pass. Points that a class with a radius holds over the others, and a cluster's points in no mask when such classes hold more of the cluster, do not count towards that median unless the instance has no other points. Then each detection of a class with a radius is worked out from its own box or mask, regardless of the others and of clusters, and painted over the result:
 
 1. **Candidates**: the points that project inside the box, or onto the mask at or above its threshold, with the mask's edge tolerance.
 2. **Level**: points are moved to `base_link` with the sensor's transform and to `base_footprint` with the floor transform. Only those 0.10 to 2.2 m above the floor are used.
