@@ -67,6 +67,9 @@ type SharedModelOutput = Arc<SyncedTopic<Model<Vec<u8>>>>;
 
 /// Data loaded from a single point cloud frame: the cloud header, parsed frame,
 /// sensor-to-base transform, camera-to-base transform, and camera intrinsics.
+/// The model's labels by class index, if any were received.
+type SharedLabels = Arc<std::sync::Mutex<Option<Arc<[String]>>>>;
+
 type LoadedFrame = (
     CloudHeader,
     FusionFrame,
@@ -186,7 +189,7 @@ async fn run() {
         None
     };
 
-    let model_labels: Arc<Mutex<Option<Vec<String>>>> = Arc::new(Mutex::new(None));
+    let model_labels = SharedLabels::default();
     let _model_info_sub = if !args.model_info_topic.is_empty() {
         let cb = model_labels_callback(model_labels.clone());
         Some(
@@ -439,7 +442,8 @@ async fn select_grid(
     }
 }
 
-fn model_labels_callback(labels: Arc<Mutex<Option<Vec<String>>>>) -> impl FnMut(Sample) {
+/// Keep the labels of the latest model info.
+fn model_labels_callback(labels: SharedLabels) -> impl FnMut(Sample) {
     move |s: Sample| {
         let info = match ModelInfo::from_cdr(s.payload().to_bytes().to_vec()) {
             Ok(v) => v,
@@ -448,9 +452,8 @@ fn model_labels_callback(labels: Arc<Mutex<Option<Vec<String>>>>) -> impl FnMut(
                 return;
             }
         };
-        if let Ok(mut guard) = labels.try_lock() {
-            *guard = Some(info.labels().into_iter().map(str::to_string).collect());
-        }
+        let new = info.labels().into_iter().map(str::to_string).collect();
+        *labels.lock().unwrap_or_else(|e| e.into_inner()) = Some(new);
     }
 }
 
@@ -585,7 +588,7 @@ pub struct Mutexes {
     info: Arc<Mutex<Option<CameraInfo<Vec<u8>>>>>,
     tf_static: Arc<Mutex<HashMap<(String, String), Transform>>>,
     grid: SharedGrid,
-    model_info: Arc<Mutex<Option<Vec<String>>>>,
+    model_info: SharedLabels,
     floor: SharedFloor,
 }
 
@@ -737,8 +740,12 @@ async fn fusion(
         .await
     };
 
-    let model_labels_guard = data.model_info.lock().await;
-    let labels = model_labels_guard.as_deref();
+    let labels = data
+        .model_info
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .clone();
+    let labels = labels.as_deref();
     let radii = match source {
         PCDSource::Lidar => limiter.classes.update(labels),
         _ => &RadiusTable::NONE,
@@ -752,7 +759,6 @@ async fn fusion(
         radii,
         object_outputs.need_labels(frame.has_clusters()),
     );
-    drop(model_labels_guard);
 
     if !instances.is_empty() {
         let start = Instant::now();
@@ -2762,7 +2768,7 @@ mod tests {
                 ))),
                 tf_static: Arc::new(Mutex::new(HashMap::new())),
                 grid: Arc::new(SyncedTopic::new("fusion/grid", 4)),
-                model_info: Arc::new(Mutex::new(None)),
+                model_info: SharedLabels::default(),
                 floor: SharedFloor::default(),
             },
             zenoh: ZenohCtx {
@@ -3821,8 +3827,40 @@ mod tests {
             .build()
             .unwrap();
         rig.data.model_output.push(model_stamp, model);
-        *rig.data.model_info.lock().await = Some(PERSON_AND_CHAIR.map(str::to_string).to_vec());
+        *rig.data.model_info.lock().unwrap() = Some(PERSON_AND_CHAIR.map(str::to_string).into());
         cloud
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn model_labels_received_while_they_are_read_are_kept() {
+        let session = local_session().await;
+        let labels = SharedLabels::default();
+        let _sub = session
+            .declare_subscriber("test/labels/info")
+            .callback_mut(model_labels_callback(labels.clone()))
+            .await
+            .unwrap();
+        let info = ModelInfo::builder()
+            .labels(&PERSON_AND_CHAIR)
+            .build()
+            .unwrap()
+            .into_cdr();
+
+        let reader = labels.lock().unwrap();
+        let sender = std::thread::spawn(move || {
+            session.put("test/labels/info", info).wait().unwrap();
+            session
+        });
+        std::thread::sleep(Duration::from_millis(100));
+        drop(reader);
+        let _session = sender.join().unwrap();
+
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while labels.lock().unwrap().is_none() && Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        let labels = labels.lock().unwrap().clone().unwrap();
+        assert_eq!(*labels, PERSON_AND_CHAIR);
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

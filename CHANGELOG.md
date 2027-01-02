@@ -24,6 +24,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Full-frame segmentation masks, `fusion/radar`, `fusion/boxes3d` and `fusion/occupancy` are not affected by `CLASS_RADIUS`.
 - Each Zenoh link queues up to 16 batches for `fusion/lidar`, `fusion/radar` and the other output topics instead of 2, so fewer output clouds are dropped when the CPU is busy. Messages are still dropped when the queue stays full.
 
+### Fixed
+
+- Labels received on `model/info` while a point cloud is being labelled are kept instead of dropped.
+
 ## [1.11.0] - 2026-12-13
 
 A fixed late-fusion point layout for consumers that join classes to LiDAR points by index, camera frames under the HAL format names, and dependency security updates.

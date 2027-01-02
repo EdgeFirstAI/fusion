@@ -257,7 +257,7 @@ Publishes a static transform from `base_link` to `base_link_optical` at 1 Hz for
 
 ### Shared State Communication
 
-Threads communicate through shared state. Calibration, transforms and labels are protected by `tokio::sync::Mutex`; the stamp-keyed buffers use a `std::sync::Mutex` never held across an `.await`, plus a `tokio::sync::Notify` for waiting readers:
+Threads communicate through shared state. Calibration and static transforms are protected by `tokio::sync::Mutex`; the labels and the floor use a `std::sync::Mutex` held only to copy or replace them; the stamp-keyed buffers use a `std::sync::Mutex` never held across an `.await`, plus a `tokio::sync::Notify` for waiting readers:
 
 | State | Lock | Writer | Readers | Purpose |
 |-------|------|--------|---------|---------|
@@ -266,7 +266,7 @@ Threads communicate through shared state. Calibration, transforms and labels are
 | `Transform` | tokio | Main thread (subscriber callback) | Fusion threads | Sensor-to-base_link transforms |
 | Floor | std (`SharedFloor`) | `floor_callback` (Zenoh cb) | LiDAR fusion thread | Latest `base_link` to `base_footprint` transform and its receive time |
 | `Grid` | std (`SyncedTopic`) | Model thread | Fusion threads | Stamp-keyed buffer of ML model occupancy predictions |
-| `ModelInfo` | tokio | `model_info_callback` (Zenoh cb) | Fusion threads | Model info for dynamic label resolution |
+| Labels | std (`SharedLabels`) | `model_labels_callback` (Zenoh cb) | Fusion threads | Labels of the latest `model/info`, for dynamic label resolution |
 | Camera ring | std (`SharedCameraRing`) | Camera converter thread | Model thread | Converted camera frames by stamp (`CAMERA_BUFFER_SIZE`) |
 
 ### Drain-Receive Pattern
