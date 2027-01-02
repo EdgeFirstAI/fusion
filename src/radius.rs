@@ -114,7 +114,7 @@ impl ClassRadii {
     /// Radii by class index in `labels`, matched ignoring letter case. No
     /// class has a radius while `labels` is `None` or empty, which is logged
     /// each time it changes. Logs the configured labels that are not in
-    /// `labels` each time `labels` changes.
+    /// `labels` each time `labels` changes to a list that is not empty.
     pub fn update(&mut self, labels: Option<&[String]>) -> &RadiusTable {
         if self.radii.is_empty() {
             return &RadiusTable::NONE;
@@ -147,7 +147,7 @@ impl ClassRadii {
     }
 
     /// Rebuild the table if `labels` changed, and return the configured labels
-    /// that are missing from the new `labels`.
+    /// that are missing from the new `labels`, or none when it is empty.
     fn resolve(&mut self, labels: &[String]) -> Vec<String> {
         if self.labels == labels {
             return Vec::new();
@@ -162,7 +162,7 @@ impl ClassRadii {
                 known = true;
                 self.table.0[i.min(UNCLASSIFIED as usize - 1)] = Some(*radius);
             }
-            if !known {
+            if !known && !labels.is_empty() {
                 unknown.push(label.clone());
             }
         }
@@ -1078,6 +1078,14 @@ mod tests {
         let states = [false, true, true, false, false];
         let reported = states.map(|known| classes.note_labels(known));
         assert_eq!(reported, [false, true, false, true, false]);
+    }
+
+    #[test]
+    fn no_configured_label_is_reported_unknown_without_model_labels() {
+        let mut classes = ClassRadii::new(vec![("person".into(), 0.5)]);
+        assert!(classes.resolve(&names(&["person"])).is_empty());
+        assert!(classes.resolve(&[]).is_empty());
+        assert!(classes.table.is_empty());
     }
 
     #[test]
