@@ -651,8 +651,11 @@ async fn load_data(msg: &Sample, data: &Mutexes) -> Result<LoadedFrame, String> 
         .get(&(BASE_LINK_FRAME_ID.to_owned(), pcd_frame_id.clone()))
         .copied()
         .or_else(|| {
+            if pcd_frame_id == BASE_LINK_FRAME_ID {
+                return Some(IDENTITY);
+            }
             warn!("Did not find transform from base_link to {}", pcd_frame_id);
-            (pcd_frame_id == BASE_LINK_FRAME_ID).then_some(IDENTITY)
+            None
         });
 
     let cam_info_cdr = {
