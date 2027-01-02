@@ -185,7 +185,7 @@ edgefirst-fusion --help
 **Output Topics:**
 
 - `--radar-output-topic <TOPIC>` - Enriched radar point cloud (default: `fusion/radar`). Set to empty (`""`) to disable publishing.
-- `--lidar-output-topic <TOPIC>` - Enriched LiDAR point cloud (default: `fusion/lidar`). Set to empty (`""`) to disable publishing.
+- `--lidar-output-topic <TOPIC>` - Enriched LiDAR point cloud, including each input point's `reflect` (default: `fusion/lidar`). Set to empty (`""`) to disable publishing. See [Enriched Point Cloud Fields](ARCHITECTURE.md#enriched-point-cloud-fields) for the 21-byte point layout, 17 bytes with a fusion model.
 - `--grid-topic <TOPIC>` - Occupancy grid output (default: `fusion/occupancy`)
 - `--bbox3d-topic <TOPIC>` - 3D bounding boxes output (default: `fusion/boxes3d`; declared only when `--bbox3d-src` names an enabled PCD topic)
 - `--model-output-topic <TOPIC>` - Model predictions output (default: `fusion/model_output`)

@@ -71,6 +71,7 @@ type LoadedFrame = (
 
 const FUSION_CLASS: &str = "fusion_class";
 const INSTANCE_ID: &str = "instance_id";
+const REFLECT: &str = "reflect";
 const TRACK_ID: &str = "track_id";
 const VISION_CLASS: &str = "vision_class";
 const MAX_CLASSIFICATION_DISTANCE: f32 = 2.0;
@@ -823,6 +824,7 @@ async fn publish(
         zenoh.ts_id,
         frame,
         header,
+        zenoh.source,
         args.has_fusion_model(),
     );
 
@@ -1334,6 +1336,7 @@ async fn publish_output(
     ts_id: TimestampId,
     frame: &FusionFrame,
     header: &CloudHeader,
+    source: PCDSource,
     has_fusion_model: bool,
 ) {
     let publ = match publ {
@@ -1341,9 +1344,9 @@ async fn publish_output(
         None => return,
     };
     let pcd = if has_fusion_model {
-        serialize_classes(frame, header)
+        serialize_classes(frame, header, source)
     } else {
-        serialize_late_fusion(frame, header)
+        serialize_late_fusion(frame, header, source)
     };
     let buf = ZBytes::from(pcd.into_cdr());
     let enc = Encoding::APPLICATION_CDR.with_schema("sensor_msgs/msg/PointCloud2");
@@ -1790,11 +1793,13 @@ fn centroids_add_tracks(centroid: &mut FusionFrame, point_tracker: &mut ByteTrac
         let vc = hist.map_or(UNCLASSIFIED, |h| h.majority_vision());
         let fc = hist.map_or(UNCLASSIFIED, |h| h.majority_fusion());
         if centroid.len >= centroid.vision_class.len() {
+            centroid.reflect.push(0);
             centroid.vision_class.push(vc);
             centroid.fusion_class.push(fc);
             centroid.instance_id.push(0);
             centroid.track_id.push(0);
         } else {
+            centroid.reflect[centroid.len] = 0;
             centroid.vision_class[centroid.len] = vc;
             centroid.fusion_class[centroid.len] = fc;
             centroid.instance_id[centroid.len] = 0;
@@ -1975,6 +1980,7 @@ fn find_marked_bins(bins: &[Vec<Bin>], frame_index: u128, args: &Args) -> Fusion
                     grid_frame.x.push(x);
                     grid_frame.y.push(y);
                     grid_frame.z.push(0.0);
+                    grid_frame.reflect.push(0);
                     grid_frame.vision_class.push(vision);
                     grid_frame.fusion_class.push(fusion);
                     grid_frame.instance_id.push(0);
@@ -2220,6 +2226,102 @@ mod tests {
         assert_eq!(tracker.get_tracklets().len(), 2);
     }
 
+    fn assert_parallel(frame: &FusionFrame) {
+        let lens = [
+            frame.x.len(),
+            frame.y.len(),
+            frame.z.len(),
+            frame.reflect.len(),
+            frame.vision_class.len(),
+            frame.fusion_class.len(),
+            frame.instance_id.len(),
+            frame.track_id.len(),
+        ];
+        assert_eq!(lens, [frame.len; 8]);
+    }
+
+    #[test]
+    fn grid_frames_have_one_value_per_point_in_every_vector() {
+        let mut tracker = centroid_tracker(10.0);
+        let both = classified_clusters(&[5.0, 20.0]);
+        let ids = get_cluster_ids(&both);
+        for timestamp in 1..=6 {
+            let mut centroid = centroids_get_class(&ids, &both);
+            centroids_update_tracker_classes(&mut centroid, &mut tracker, timestamp);
+            assert_parallel(&centroid);
+        }
+        let one = classified_clusters(&[5.0]);
+        let mut centroid = centroids_get_class(&get_cluster_ids(&one), &one);
+        centroids_update_tracker_classes(&mut centroid, &mut tracker, 7);
+        centroids_add_tracks(&mut centroid, &mut tracker, 7);
+        assert_eq!(centroid.len, 2);
+        assert_parallel(&centroid);
+
+        let args = Args::try_parse_from(["edgefirst-fusion", "--bin-delay", "0"]).unwrap();
+        let bins = vec![vec![Bin {
+            vision_classes: vec![1],
+            fusion_classes: vec![1],
+            last_masked: 0,
+            first_marked: 0,
+        }]];
+        let marked = find_marked_bins(&bins, 0, &args);
+        assert_eq!(marked.len, 1);
+        assert_parallel(&marked);
+    }
+
+    async fn local_session() -> Session {
+        let mut cfg = zenoh::Config::default();
+        cfg.insert_json5("scouting/multicast/enabled", "false")
+            .unwrap();
+        cfg.insert_json5("listen/endpoints", "[]").unwrap();
+        zenoh::open(cfg).await.unwrap()
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 1)]
+    async fn output_layout_follows_the_source() {
+        let session = local_session().await;
+        let cases = [
+            (PCDSource::Lidar, "", 21),
+            (PCDSource::Radar, "", 20),
+            (PCDSource::Lidar, "model.tflite", 17),
+            (PCDSource::Radar, "model.tflite", 16),
+        ];
+        for (i, (source, model, point_step)) in cases.into_iter().enumerate() {
+            let mut args = Args::try_parse_from(["edgefirst-fusion", "--model", model]).unwrap();
+            args.normalize();
+            let key = format!("test/output/{i}");
+            let sub = session.declare_subscriber(key.clone()).await.unwrap();
+            let zenoh = ZenohCtx {
+                ts_id: stamp::timestamp_id(&session),
+                source,
+                pcd_sub: None,
+                output_publ: Some(session.declare_publisher(key).await.unwrap()),
+                grid_publ: None,
+                bbox_publ: None,
+            };
+            let mut frame = classified_clusters(&[5.0, 20.0]);
+            frame.reflect = vec![128, 255];
+
+            publish(
+                &zenoh,
+                &args,
+                &cloud_header(1),
+                &frame,
+                &HashMap::new(),
+                &mut centroid_tracker(0.5),
+                &mut [],
+                0,
+            )
+            .await;
+
+            let sample = sub.recv_async().await.unwrap();
+            let pcd = PointCloud2::from_cdr(sample.payload().to_bytes().to_vec()).unwrap();
+            assert_eq!(pcd.point_step(), point_step, "{source:?} model={model:?}");
+            let has_reflect = pcd.fields().iter().any(|f| f.name == "reflect");
+            assert_eq!(has_reflect, source == PCDSource::Lidar);
+        }
+    }
+
     #[test]
     fn tf_msg_carries_given_stamp() {
         let stamp = Time {
@@ -2233,11 +2335,7 @@ mod tests {
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 1)]
     async fn put_stamped_sets_sample_timestamp_to_stamp() {
-        let mut cfg = zenoh::Config::default();
-        cfg.insert_json5("scouting/multicast/enabled", "false")
-            .unwrap();
-        cfg.insert_json5("listen/endpoints", "[]").unwrap();
-        let session = zenoh::open(cfg).await.unwrap();
+        let session = local_session().await;
         let sub = session.declare_subscriber("test/stamped").await.unwrap();
         let publ = session.declare_publisher("test/stamped").await.unwrap();
         let stamp = Time {
