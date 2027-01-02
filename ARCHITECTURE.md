@@ -321,11 +321,11 @@ The grid tracker (`--track`) belongs to the fusion model thread and runs once pe
 
 ### Statistics
 
-Each fusion thread logs a line every `STATS_INTERVAL` seconds (`0` disables), prefixed with the pipeline: `fusion/radar` or `fusion/lidar` for point-cloud pairing, and `fusion/model cube↔camera` for the radar-cube and camera pairing:
+Each fusion thread logs a line every `STATS_INTERVAL` seconds (`0` disables), prefixed with the pipeline: `fusion/radar` or `fusion/lidar` for point-cloud scans and pairing, and `fusion/model cube↔camera` for the radar-cube and camera pairing:
 
 ```text
-[fusion/radar] paired=118 too_far=0 missing=2 grid_too_far=0 grid_missing=0 delta p50=-4.1ms max=12.0ms grid_delta p50=-144.1ms max=181.0ms wait p50=0.0ms max=50.0ms latency p50=121.3ms max=140.2ms
-[fusion/model cube↔camera] paired=100 too_far=0 missing=0 stale=0 delta p50=-3.0ms max=16.0ms wait p50=0.0ms max=0.0ms latency p50=125.0ms max=150.1ms
+[fusion/radar] paired=118 too_far=0 missing=2 grid_too_far=0 grid_missing=0 received=123 skipped=2 published=120 failed=1 delta p50=-4.1ms p95=9.8ms max=12.0ms grid_delta p50=-144.1ms p95=172.4ms max=181.0ms wait p50=0.0ms p95=48.7ms max=50.0ms latency p50=121.3ms p95=133.0ms max=140.2ms work p50=12.6ms p95=19.9ms max=27.3ms
+[fusion/model cube↔camera] paired=100 too_far=0 missing=0 stale=0 delta p50=-3.0ms p95=14.0ms max=16.0ms wait p50=0.0ms p95=0.0ms max=0.0ms latency p50=125.0ms p95=141.7ms max=150.1ms
 ```
 
 | Field | Meaning |
@@ -334,11 +334,18 @@ Each fusion thread logs a line every `STATS_INTERVAL` seconds (`0` disables), pr
 | `too_far` | Selections whose nearest candidate was farther than `MAX_TEMPORAL_DELTA`, so the input was skipped. Persistent counts mean the inputs are in different clock domains or a service is stalled. |
 | `missing` | Nothing buffered to pair with (nothing yet, or every entry aged out). Not counted when `VISION_MODEL_TOPIC` is empty. |
 | `grid_too_far`, `grid_missing` | The same for fusion-grid selections against `MAX_GRID_DELTA`. Point-cloud lines only. |
+| `received` | Point clouds taken from the subscriber. Always `skipped` + `published` + `failed`. Point-cloud lines only, as are the next three. |
+| `skipped` | Point clouds discarded unread because a newer one was already waiting when the thread came back for the next. |
+| `published` | Point clouds processed, with the output cloud handed to Zenoh without an error. The results of publishing `fusion/boxes3d` and the grid don't count. An output cloud that Zenoh drops on the way to a subscriber still counts. With an empty output topic it counts the processed clouds. |
+| `failed` | Point clouds that could not be read, that arrived before the camera info, or whose output cloud Zenoh refused. Each is logged. |
 | `stale` | Camera frames skipped because they arrived too long after capture, so their camera buffer may already be overwritten. Cube and camera line only. |
-| `delta` | Signed stamp difference (candidate minus target) of paired selections: median and largest magnitude. |
+| `delta` | Signed stamp difference (candidate minus target) of paired selections: median, and 95th percentile and largest magnitude. |
 | `grid_delta` | The same for paired grids (grid stamp minus point-cloud stamp). |
-| `wait` | Time spent waiting for a sample at or after the target: median and maximum. |
-| `latency` | Receive time minus the point-cloud stamp (cube stamp on the cube and camera line): median and maximum. |
+| `wait` | Time spent waiting for a sample at or after the target: median, 95th percentile and maximum. |
+| `latency` | Receive time minus the point-cloud stamp (cube stamp on the cube and camera line): median, 95th percentile and maximum. |
+| `work` | Time from taking a point cloud to having published it, or to its failure, less its wait for `model/output`: median, 95th percentile and maximum. It covers the `published` and `failed` point clouds, not the `skipped` ones. Point-cloud lines only. |
+
+The counters cover the interval since the last line. The delay summaries cover the last 256 samples of that interval. `skipped` counts the scans lost to long turns. A scan that arrives during a turn waits for the next one, and is `skipped` only when another scan arrives in the same turn.
 
 Warnings name the topics and the difference: `[<pipeline>] model/output stamp is … s from the point cloud`, separately `[<pipeline>] fusion grid stamp is … s from the point cloud`, and for the cube pairing `<radar cube topic> and <camera topic> stamps differ by …`. Each is logged the first time its limit is exceeded, and again at most once per stats interval while skips continue; with `STATS_INTERVAL=0` each is logged once per run. The stale-conversion warning follows the same rule.
 
@@ -373,6 +380,10 @@ All messages use **ROS2 CDR (Common Data Representation)** serialization.
 | `fusion/boxes3d` | `edgefirst_msgs/Detect` | 3D bounding boxes from clustered points |
 | `fusion/model_output` | `edgefirst_msgs/Mask` | Raw ML model grid output |
 | `fusion/model_output/tracked` | `edgefirst_msgs/Mask` | Tracked ML model grid (with `--track`) |
+
+### Send Queue
+
+Every output topic is published at Zenoh's `Data` priority with `Drop` congestion control. Each subscriber's link queues up to 16 Zenoh batches of at most 64 KiB at that priority, set in the Zenoh `Config` built by `args.rs`; the other priorities keep Zenoh's default of 2. A message larger than a batch is sent as fragments, one batch each: a `fusion/lidar` cloud of 28,000 points at 21 bytes takes 9. A message that needs more than 16 is still sent, but waits for the link to drain while it is queued. When a link's queue is full and does not drain in time, Zenoh drops the message for that link only, without an error. Batches are allocated when first used, up to 1 MiB a link.
 
 ### Enriched Point Cloud Fields
 

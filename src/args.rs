@@ -147,7 +147,7 @@ pub struct Args {
     #[arg(long, env, default_value = "0.0", allow_hyphen_values = true)]
     pub lidar_time_offset: f32,
 
-    /// Seconds between pairing statistics log lines. 0 disables.
+    /// Seconds between statistics log lines. 0 disables.
     #[arg(long, env, default_value = "10.0", allow_hyphen_values = true)]
     pub stats_interval: f32,
 
@@ -455,6 +455,9 @@ fn zenoh_namespace() -> String {
     }
 }
 
+/// Batches that each Zenoh link queues at the `Data` priority.
+const POINT_CLOUD_QUEUE_SIZE: usize = 16;
+
 impl From<Args> for Config {
     fn from(args: Args) -> Self {
         let mut config = Config::default();
@@ -489,6 +492,13 @@ impl From<Args> for Config {
 
         config
             .insert_json5("scouting/multicast/interface", &json!("lo").to_string())
+            .unwrap();
+
+        config
+            .insert_json5(
+                "transport/link/tx/queue/size/data",
+                &json!(POINT_CLOUD_QUEUE_SIZE).to_string(),
+            )
             .unwrap();
 
         config
@@ -538,6 +548,16 @@ mod tests {
         "LIDAR_TIME_OFFSET",
         "STATS_INTERVAL",
     ];
+
+    #[test]
+    fn zenoh_config_queues_16_batches_for_point_clouds() {
+        let args = Args::parse_from(["edgefirst-fusion"]);
+        let size = Config::from(args)
+            .get_json("transport/link/tx/queue/size")
+            .unwrap();
+        let size: serde_json::Value = serde_json::from_str(&size).unwrap();
+        assert_eq!(size["data"], 16);
+    }
 
     #[test]
     fn every_env_arg_is_either_scrubbable_or_explicitly_kept() {

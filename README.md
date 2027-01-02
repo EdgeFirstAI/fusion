@@ -216,7 +216,7 @@ See [Timestamps and Temporal Alignment](ARCHITECTURE.md#timestamps-and-temporal-
 - `--camera-buffer-size <N>` - Converted camera frames buffered for radar-cube pairing. A cube arrives 110-150 ms after its stamp, so its frame is several frames back (default: `8`)
 - `--radar-time-offset <SECS>` - Added to the radar point-cloud stamp to form the `model/output` pairing target. May be negative (default: `0.0`)
 - `--lidar-time-offset <SECS>` - Added to the LiDAR point-cloud stamp (start of sweep) to form the `model/output` pairing target. May be negative (default: `0.0`)
-- `--stats-interval <SECS>` - Seconds between pairing statistics log lines, 0 = disabled (default: `10.0`)
+- `--stats-interval <SECS>` - Seconds between statistics log lines, 0 = disabled (default: `10.0`). Each point-cloud line counts the scans received, skipped, published and failed, and gives the median, 95th percentile and maximum of the pairing, wait, latency and work times. See [Statistics](ARCHITECTURE.md#statistics) for every field
 
 **Tracking Configuration:**
 
