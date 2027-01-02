@@ -58,7 +58,8 @@ INFO_TOPIC="camera/info"
 
 # Radar fusion output topic. Only active when RADAR_PCD_TOPIC is set.
 # Publishes radar points annotated with vision_class, instance_id and
-# track_id (0 = untracked). Late-fusion layout is a fixed 20 bytes/point.
+# track_id (0 = untracked). The layout is 20 bytes/point, or 16 with a fusion
+# model (MODEL).
 # Set to "" to disable publishing.
 RADAR_OUTPUT_TOPIC="fusion/radar"
 
@@ -66,7 +67,7 @@ RADAR_OUTPUT_TOPIC="fusion/radar"
 # Publishes LiDAR points annotated with vision_class, instance_id and
 # track_id (0 = untracked), plus the input's reflect value. reflect is 0 for
 # every point when the input has no UINT8 reflect field.
-# Late-fusion layout is a fixed 21 bytes/point.
+# The layout is 21 bytes/point, or 17 with a fusion model (MODEL).
 # Set to "" to disable publishing.
 LIDAR_OUTPUT_TOPIC="fusion/lidar"
 
