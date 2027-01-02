@@ -232,7 +232,7 @@ A detection box or mask also covers the wall and floor behind an object. For eac
 
 Labels are those of the model, in any letter case. One the model does not have is ignored with a warning. Until the labels arrive on `model/info`, and always when `MODEL_INFO_TOPIC` is empty or the model lists no labels, no class has a radius and every point a detection covers is labelled; the log says so when it starts and when it ends. Metres are a plain decimal number from 0.1 to 3.0. A malformed entry, a repeated label or a number out of range stops the service at startup with a message naming the entry. Classes without a radius are labelled as before.
 
-Leaving out the floor and filling in missed points need the `base_link` to `base_footprint` transform that the navigation costmap publishes on `tf`. Without it labels are only trimmed to the radius, and can include some floor.
+Leaving out the floor and filling in missed points need the `base_link` to `base_footprint` transform that the navigation costmap publishes on `tf`, and the LiDAR's own transform on `tf_static`. Without either, labels are only trimmed to the radius, and can include some floor.
 
 That transform must be right. The costmap builds it from its `MOUNTING_HEIGHT`, which must be the height of `base_link` above the floor, and from its levelling. When the floor in it is 0.10 m or more too high at the object, floor points beside the object can take its class. That is 0.10 m of mounting height, or a level error or ramp of 2.3° for an object 2.5 m away and 1° at 6 m. When it is too low, the object's lowest points are left out.
 

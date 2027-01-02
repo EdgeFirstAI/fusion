@@ -70,13 +70,29 @@ type SharedModelOutput = Arc<SyncedTopic<Model<Vec<u8>>>>;
 /// The model's labels by class index, if any were received.
 type SharedLabels = Arc<std::sync::Mutex<Option<Arc<[String]>>>>;
 
+/// A point cloud, the transforms from `base_link` to its sensor, or `None` when
+/// unknown, and to the camera, and the camera's calibration.
 type LoadedFrame = (
     CloudHeader,
     FusionFrame,
-    Transform,
+    Option<Transform>,
     Transform,
     CameraInfo<Vec<u8>>,
 );
+
+const IDENTITY: Transform = Transform {
+    translation: Vector3 {
+        x: 0.0,
+        y: 0.0,
+        z: 0.0,
+    },
+    rotation: Quaternion {
+        x: 0.0,
+        y: 0.0,
+        z: 0.0,
+        w: 1.0,
+    },
+};
 
 const FUSION_CLASS: &str = "fusion_class";
 const INSTANCE_ID: &str = "instance_id";
@@ -633,25 +649,11 @@ async fn load_data(msg: &Sample, data: &Mutexes) -> Result<LoadedFrame, String> 
         .lock()
         .await
         .get(&(BASE_LINK_FRAME_ID.to_owned(), pcd_frame_id.clone()))
-        .map_or_else(
-            || {
-                warn!("Did not find transform from base_link to {}", pcd_frame_id);
-                Transform {
-                    translation: Vector3 {
-                        x: 0.0,
-                        y: 0.0,
-                        z: 0.0,
-                    },
-                    rotation: Quaternion {
-                        x: 0.0,
-                        y: 0.0,
-                        z: 0.0,
-                        w: 1.0,
-                    },
-                }
-            },
-            |v| *v,
-        );
+        .copied()
+        .or_else(|| {
+            warn!("Did not find transform from base_link to {}", pcd_frame_id);
+            (pcd_frame_id == BASE_LINK_FRAME_ID).then_some(IDENTITY)
+        });
 
     let cam_info_cdr = {
         let guard = data.info.lock().await;
@@ -670,25 +672,11 @@ async fn load_data(msg: &Sample, data: &Mutexes) -> Result<LoadedFrame, String> 
         .lock()
         .await
         .get(&(BASE_LINK_FRAME_ID.to_owned(), cam_frame_id.clone()))
-        .map_or_else(
-            || {
-                warn!("Did not find transform from base_link to {cam_frame_id}");
-                Transform {
-                    translation: Vector3 {
-                        x: 0.0,
-                        y: 0.0,
-                        z: 0.0,
-                    },
-                    rotation: Quaternion {
-                        x: 0.0,
-                        y: 0.0,
-                        z: 0.0,
-                        w: 1.0,
-                    },
-                }
-            },
-            |v| *v,
-        );
+        .copied()
+        .unwrap_or_else(|| {
+            warn!("Did not find transform from base_link to {cam_frame_id}");
+            IDENTITY
+        });
 
     Ok((header, frame, transform, cam_transform, cam_info))
 }
@@ -697,7 +685,7 @@ async fn load_data(msg: &Sample, data: &Mutexes) -> Result<LoadedFrame, String> 
 #[allow(clippy::too_many_arguments)]
 async fn fusion(
     frame: &mut FusionFrame,
-    transform: Transform,
+    transform: Option<Transform>,
     cam_transform: Transform,
     cam_info: &CameraInfo<Vec<u8>>,
     args: &Args,
@@ -711,7 +699,7 @@ async fn fusion(
     let cam_mtx = cam_info.k().map(|v| v as f32);
     transform_and_project_points(
         frame,
-        &transform,
+        &transform.unwrap_or(IDENTITY),
         &cam_transform,
         &cam_mtx,
         (cam_info.width() as f32, cam_info.height() as f32),
@@ -762,7 +750,7 @@ async fn fusion(
 
     if !instances.is_empty() {
         let start = Instant::now();
-        limiter.paint(frame, &instances, &transform, &data.floor, start);
+        limiter.paint(frame, &instances, transform.as_ref(), &data.floor, start);
         stats.record_radius(start.elapsed());
     }
 
@@ -818,15 +806,21 @@ impl RadiusLimiter {
     }
 
     /// Label the points of `instances`, using the floor when it is usable at
-    /// `now`. `sensor` is the transform from `base_link` to the point cloud.
+    /// `now`. `sensor` is the transform from `base_link` to the point cloud;
+    /// without it the floor is not used.
     fn paint(
         &mut self,
         frame: &mut FusionFrame,
         instances: &[Instance],
-        sensor: &Transform,
+        sensor: Option<&Transform>,
         floor: &SharedFloor,
         now: Instant,
     ) {
+        let Some(sensor) = sensor else {
+            let sensor = isometry_from_transform(&IDENTITY);
+            self.painter.paint(frame, instances, &sensor, None);
+            return;
+        };
         let floor = floor
             .lock()
             .unwrap_or_else(|e| e.into_inner())
@@ -3776,7 +3770,7 @@ mod tests {
 
     /// A cloud of a column of 13 points standing on a floor 0.5 m below the
     /// sensor, after giving `rig` a person's box that covers the upper 12.
-    async fn detected_column(rig: &ScanRig) -> Vec<u8> {
+    async fn detected_column(rig: &ScanRig, frame_id: &str) -> Vec<u8> {
         let mut points = Vec::new();
         for k in 0..13 {
             for v in [2.0f32, 0.0, -0.35 + k as f32 * 0.05] {
@@ -3792,7 +3786,7 @@ mod tests {
         };
         let cloud = PointCloud2::builder()
             .stamp(stamp::ns_to_time(SCAN_BASE_NS))
-            .frame_id("lidar")
+            .frame_id(frame_id)
             .height(1)
             .width(13)
             .fields(&[
@@ -3810,6 +3804,8 @@ mod tests {
             .unwrap()
             .into_cdr();
 
+        let sensor = (BASE_LINK_FRAME_ID.into(), "lidar".into());
+        rig.data.tf_static.lock().await.insert(sensor, IDENTITY);
         // The camera looks along +z, so its frame turns +z to the sensor's +x.
         rig.data.tf_static.lock().await.insert(
             (BASE_LINK_FRAME_ID.into(), "camera".into()),
@@ -3877,7 +3873,7 @@ mod tests {
             .unwrap();
         let mut state = FusionState::new(&rig.args);
 
-        let cloud = detected_column(&rig).await;
+        let cloud = detected_column(&rig, "lidar").await;
         rig.zenoh.grid_publ = Some(
             rig.session
                 .declare_publisher("test/floor/grid")
@@ -3930,6 +3926,29 @@ mod tests {
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn the_floor_is_used_only_when_the_pose_of_the_sensor_is_known() {
+        for (frame_id, labelled) in [("lidar", 13), ("unknown", 12), (BASE_LINK_FRAME_ID, 13)] {
+            let mut rig = scan_rig("pose").await;
+            rig.args.lidar_pcd_topic = "lidar".into();
+            rig.args.class_radius = "person=0.5".into();
+            let mut state = FusionState::new(&rig.args);
+            let cloud = detected_column(&rig, frame_id).await;
+            let time = Time { sec: 1, nanosec: 0 };
+            let msg = footprint_msg(BASE_LINK_FRAME_ID, BASE_FOOTPRINT_FRAME_ID, time, 0.5);
+            let pose = TransformStamped::from_cdr(msg).unwrap().transform();
+            *rig.data.floor.lock().unwrap() = Floor::new(&pose, Instant::now());
+
+            rig.input.put(cloud).await.unwrap();
+            rig.turn(&mut state).await;
+            let sample = rig.output.recv_async().await.unwrap();
+            let out = PointCloud2::from_cdr(sample.payload().to_bytes().to_vec()).unwrap();
+            let people = out.data().as_chunks::<21>().0;
+            let people = people.iter().filter(|p| p[12] == 0).count();
+            assert_eq!(people, labelled, "{frame_id}");
+        }
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn radar_points_are_labelled_without_a_radius() {
         for (source, step, labelled) in [(PCDSource::Lidar, 21, 13), (PCDSource::Radar, 20, 12)] {
             let mut rig = scan_rig("source").await;
@@ -3937,7 +3956,7 @@ mod tests {
             rig.args.lidar_pcd_topic = "lidar".into();
             rig.args.class_radius = "person=0.5".into();
             let mut state = FusionState::new(&rig.args);
-            let cloud = detected_column(&rig).await;
+            let cloud = detected_column(&rig, "lidar").await;
             let time = Time { sec: 1, nanosec: 0 };
             let msg = footprint_msg(BASE_LINK_FRAME_ID, BASE_FOOTPRINT_FRAME_ID, time, 0.5);
             let pose = TransformStamped::from_cdr(msg).unwrap().transform();
