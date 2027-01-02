@@ -106,8 +106,9 @@ BACKGROUND_INDEX="-1"
 # No class has a radius until the model's labels arrive, or when
 # MODEL_INFO_TOPIC is empty or the model lists no labels. The log says so.
 # The floor comes from the navigation costmap's transform on tf, so the
-# costmap's MOUNTING_HEIGHT and levelling must be right: a floor 0.10 m or more
-# too high labels floor points beside the object.
+# costmap's MOUNTING_HEIGHT and levelling must be right: a MOUNTING_HEIGHT
+# 0.10 m or more too large places the floor too low and labels floor points
+# beside the object, and one too small leaves out the object's lowest points.
 CLASS_RADIUS="person=0.5"
 
 # ---------------------------------------------------------------------------

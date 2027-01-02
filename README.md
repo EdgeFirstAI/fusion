@@ -234,7 +234,7 @@ Labels are those of the model, in any letter case. One the model does not have i
 
 Leaving out the floor and filling in missed points need the `base_link` to `base_footprint` transform that the navigation costmap publishes on `tf`, and the LiDAR's own transform on `tf_static`. Without either, labels are only trimmed to the radius, and can include some floor.
 
-That transform must be right. The costmap builds it from its `MOUNTING_HEIGHT`, which must be the height of `base_link` above the floor, and from its levelling. When the floor in it is 0.10 m or more too high at the object, floor points beside the object can take its class. That is 0.10 m of mounting height, or a level error or ramp of 2.3° for an object 2.5 m away and 1° at 6 m. When it is too low, the object's lowest points are left out.
+That transform must be right. The costmap builds it from its `MOUNTING_HEIGHT`, which must be the height of `base_link` above the floor, and from its levelling. When it places the floor 0.10 m or more too low at the object, floor points beside the object can take its class. That is a `MOUNTING_HEIGHT` 0.10 m too large, or a level error or rising ramp of 2.3° for an object 2.5 m away and 1° at 6 m. When it places the floor too high, as with a `MOUNTING_HEIGHT` that is too small, the object's lowest points are left out.
 
 Missed points are filled in only next to the ones the detection found, so the nearest part of something that touches the object can take its class too, up to about 0.2 m, unless another detection already labelled it. See [Class Radius](ARCHITECTURE.md#class-radius) for the rule.
 

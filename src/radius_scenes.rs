@@ -91,19 +91,19 @@ impl Random {
 #[derive(Clone, Copy)]
 pub enum FloorPose {
     Unknown,
-    /// Metres that every height is too large by.
-    TooHigh(f32),
+    /// Metres that the floor is placed too low by.
+    TooLow(f32),
     /// Degrees that the floor appears to rise away from the sensor.
     Rising(f32),
 }
 
-pub const EXACT: FloorPose = FloorPose::TooHigh(0.0);
+pub const EXACT: FloorPose = FloorPose::TooLow(0.0);
 
 impl FloorPose {
     fn floor(self) -> Option<Floor> {
         let (error, degrees) = match self {
             Self::Unknown => return None,
-            Self::TooHigh(error) => (error, 0.0),
+            Self::TooLow(error) => (error, 0.0),
             Self::Rising(degrees) => (0.0, degrees),
         };
         let level = UnitQuaternion::from_euler_angles(0.0, -degrees.to_radians(), 0.0);
@@ -383,13 +383,13 @@ mod tests {
     }
 
     #[test]
-    fn a_floor_that_is_too_high_labels_the_floor_and_no_chair_a_step_away() {
+    fn a_floor_that_is_too_low_labels_the_floor_and_no_chair_a_step_away() {
         for error in [0.12, 0.475] {
-            let scene = Scene::chair_beside(0.30).with_floor(FloorPose::TooHigh(error));
-            check("too high", scene, 1123, [0, 185]);
+            let scene = Scene::chair_beside(0.30).with_floor(FloorPose::TooLow(error));
+            check("too low", scene, 1123, [0, 185]);
         }
-        let scene = Scene::chair_beside(0.30).with_floor(FloorPose::TooHigh(0.05));
-        check("a little too high", scene, 1080, [0, 0]);
+        let scene = Scene::chair_beside(0.30).with_floor(FloorPose::TooLow(0.05));
+        check("a little too low", scene, 1080, [0, 0]);
     }
 
     #[test]
