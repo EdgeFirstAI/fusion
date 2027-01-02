@@ -34,6 +34,7 @@ graph TB
         ModelSub["model/output<br/>Model"]
         InfoSub["camera/info<br/>CameraInfo"]
         TFSub["tf_static<br/>TransformStamped"]
+        FloorSub["tf<br/>TransformStamped"]
         CubeSub["radar/cube<br/>RadarCube"]
         ModelInfoSub["model/info<br/>ModelInfo"]
     end
@@ -74,6 +75,7 @@ graph TB
     ModelInfoSub --> Init
     InfoSub --> Init
     TFSub --> Init
+    FloorSub --> Init
 
     RadarThread --> RadarOut
     RadarThread --> GridOut
@@ -137,7 +139,7 @@ Each fusion thread runs a continuous processing loop:
 graph TD
     Receive["1. Receive PCD<br/>(drain to latest)"] --> Load["2. Load Shared Data<br/>Transform, CameraInfo, Model Info"]
     Load --> Project["3. Project Points<br/>3D → 2D using calibration"]
-    Project --> Classify["4. Late Fusion<br/>Classify points via mask"]
+    Project --> Classify["4. Late Fusion<br/>Classify points via mask or boxes,<br/>within the class radius for LiDAR"]
     Classify --> ModelFuse["5. Model Fusion<br/>Apply grid predictions"]
     ModelFuse --> Track["6. Track Objects<br/>(optional ByteTrack)"]
     Track --> Publish["7. Publish Results<br/>PCD, Grid, BBox3D"]
@@ -149,12 +151,42 @@ graph TD
 1. **Receive**: Drain the Zenoh subscription queue and process only the newest point cloud. Includes exponential backoff timeout (2s → 1h) when no data arrives.
 2. **Load**: Acquire locks on shared camera info, transforms, and model info. Skip frame if any required data is unavailable. The model output and fusion grid are not taken here; they are selected by stamp in steps 4 and 5.
 3. **Project**: Using the TF transform (base_link → sensor) and camera intrinsics, project 3D points to 2D camera coordinates. The original point XYZ values are **not modified** — the projection is used only to determine which pixel each point maps to for classification. The output retains the original sensor-frame coordinates and `frame_id`.
-4. **Late Fusion (Vision)**: Select the `model/output` buffered nearest the pairing target, waiting up to `SYNC_WAIT` for one stamped at or after it. For each projected point, sample its segmentation mask to assign a class label. Supports both clustered (per-cluster majority vote) and non-clustered (per-point) modes.
+4. **Late Fusion (Vision)**: Select the `model/output` buffered nearest the pairing target, waiting up to `SYNC_WAIT` for one stamped at or after it. For each projected point, sample its segmentation mask to assign a class label. Supports both clustered (per-cluster majority vote) and non-clustered (per-point) modes. LiDAR points of a class with a radius are labelled by a separate rule (see [Class Radius](#class-radius)).
 5. **Model Fusion**: Select the grid predictions nearest the pairing target (no wait) and classify points by spatial proximity to the predicted occupancy cells.
 6. **Track**: ByteTrack tracker associates detections across frames using IoU matching and Kalman filtering. Maintains object persistence for configurable duration after disappearing.
 7. **Publish**: Serialize enriched point cloud, occupancy grid, and 3D bounding boxes as ROS2 CDR messages and publish to Zenoh.
 
 **Thread Count:** 1 per enabled sensor source (radar, LiDAR)
+
+#### Class Radius
+
+`CLASS_RADIUS` gives some classes a radius. On `fusion/lidar`, a detection of such a class labels the points of the object and not the background its box or mask covers. The rule applies to detection boxes and per-box masks. A full-frame segmentation mask, and radar, are not affected.
+
+Detections of the other classes are painted first, by the clustered or per-point mode above. With per-box masks, points more than 1 m from the median depth of their instance are left unlabelled in this pass. Points that a class with a radius holds over the others, and a cluster's points in no mask when such classes hold more of the cluster, do not count towards that median unless the instance has no other points. Then each detection of a class with a radius is worked out from its own box or mask, regardless of the others and of clusters, and painted over the result:
+
+1. **Candidates**: the points that project inside the box, or onto the mask at or above its threshold, with the mask's edge tolerance.
+2. **Level**: points are moved to `base_link` with the sensor's transform and to `base_footprint` with the floor transform. Only those 0.10 to 2.2 m above the floor are used.
+3. **Core**: the candidates whose range from the sensor is below the 15th percentile of the candidates' ranges plus the radius.
+4. **Centre**: the median `x` and the median `y` of the core.
+5. **Trim**: candidates within the radius of the centre, measured along the floor, take the detection's class, instance and track.
+6. **Fill**: other points within the radius take them too when no detection of another class labelled them and they are in a 0.1 m floor cell that holds a core point within 0.3 m of the centre, or in one that shares an edge or a corner with such a cell. A core of fewer than 10 points is not filled.
+
+A point taken by several detections goes to the one whose centre is nearer. A point that none takes keeps the label the first pass gave it, if any. A detection with no candidate in the height band labels nothing. Only the labels change: points are not dropped, moved or reordered.
+
+The rule measures distance and does not recognise shapes, so its result depends on what is near the object:
+
+- **Another object whose mask overlaps the object's**, such as a chair beside a person, is judged by the depth of the points that count towards its median. When most of those are background more than 1 m from the chair, the chair's points under the person's mask and outside the radius get no class. With unclustered input, the points that the chair gets without a radius keep their label unless the person takes them. With clustered input they can lose it: when a wall cluster behind the chair also takes the chair's label and has more points that count than the chair's own cluster, the wall is labelled as the chair and the chair gets no class.
+- **Something touching the object**, such as a chair, a door post, a wall close behind or a second person that was not detected, can take the label in the first 0.1 to 0.2 m beside the object's points, unless a detection of another class labelled it. The rest of it does not.
+- **Something in front of the object, inside its box**, belongs to the core when it is among the nearest candidates. When it holds at least 15% of the candidates and is nearer than the object by more than the radius, it is the whole core: it takes the label and the object gets none. A post 0.6 m in front of a person 4 m away does this. When it is within the radius, both are labelled.
+- **Something behind the object, inside its box** and farther from it than the radius, is left out while the object holds at least about 15% of the candidates. With a smaller share the centre can fall on the background: the background within the radius of it takes the label and the object gets none. When it is within the radius, both are labelled.
+
+**The floor** is the latest `base_link` to `base_footprint` transform on `tf`, which the navigation costmap publishes with each grid. It is used for 2 s after it is received, whatever its stamp, and only when the sensor's own transform from `base_link` is known or the cloud is in `base_link`. Without the floor, steps 3 to 5 run in `base_link` on points at every height, and nothing is filled in. A floor transform that goes missing or comes back is logged once each time.
+
+The transform's height and level must be right. The costmap sets them from its `MOUNTING_HEIGHT` and its levelling. Where the transform places the floor 0.10 m or more too low, as with a `MOUNTING_HEIGHT` that much too large, the real floor's points are in the height band: those next to the object, and those in its box within the radius, are labelled. A level error or a rising ramp of 2.3° does this 2.5 m from the sensor, and one of 1° does it at 6 m. A floor placed too high leaves out the object's lowest points.
+
+**3D boxes and occupancy** are built from the labels that every detection would give without a radius, so `CLASS_RADIUS` does not change `fusion/boxes3d` or `fusion/occupancy`. This second set of labels is made only when one of them is published from the LiDAR and the scan has a detection of a class with a radius.
+
+Labels are matched against `model/info`, so no class has a radius until it arrives, or when `MODEL_INFO_TOPIC` is empty or the model lists no labels. The log says when the labels are missing and when they arrive. See `src/radius.rs`.
 
 **Sensor orientation assumptions:**
 
@@ -227,15 +259,16 @@ Publishes a static transform from `base_link` to `base_link_optical` at 1 Hz for
 
 ### Shared State Communication
 
-Threads communicate through shared state. Calibration, transforms and labels are protected by `tokio::sync::Mutex`; the stamp-keyed buffers use a `std::sync::Mutex` never held across an `.await`, plus a `tokio::sync::Notify` for waiting readers:
+Threads communicate through shared state. Calibration and static transforms are protected by `tokio::sync::Mutex`; the labels and the floor use a `std::sync::Mutex` held only to copy or replace them; the stamp-keyed buffers use a `std::sync::Mutex` never held across an `.await`, plus a `tokio::sync::Notify` for waiting readers:
 
 | State | Lock | Writer | Readers | Purpose |
 |-------|------|--------|---------|---------|
 | `CameraInfo` | tokio | Main thread (subscriber callback) | Fusion threads | Camera calibration matrix |
 | `ModelOutput` | std (`SyncedTopic`) | Zenoh callback | Fusion threads | Stamp-keyed buffer of `model/output` (`MODEL_BUFFER_SIZE`) for late fusion |
 | `Transform` | tokio | Main thread (subscriber callback) | Fusion threads | Sensor-to-base_link transforms |
+| Floor | std (`SharedFloor`) | `floor_callback` (Zenoh cb) | LiDAR fusion thread | Latest `base_link` to `base_footprint` transform and its receive time |
 | `Grid` | std (`SyncedTopic`) | Model thread | Fusion threads | Stamp-keyed buffer of ML model occupancy predictions |
-| `ModelInfo` | tokio | `model_info_callback` (Zenoh cb) | Fusion threads | Model info for dynamic label resolution |
+| Labels | std (`SharedLabels`) | `model_labels_callback` (Zenoh cb) | Fusion threads | Labels of the latest `model/info`, for dynamic label resolution |
 | Camera ring | std (`SharedCameraRing`) | Camera converter thread | Model thread | Converted camera frames by stamp (`CAMERA_BUFFER_SIZE`) |
 
 ### Drain-Receive Pattern
@@ -321,11 +354,11 @@ The grid tracker (`--track`) belongs to the fusion model thread and runs once pe
 
 ### Statistics
 
-Each fusion thread logs a line every `STATS_INTERVAL` seconds (`0` disables), prefixed with the pipeline: `fusion/radar` or `fusion/lidar` for point-cloud pairing, and `fusion/model cube↔camera` for the radar-cube and camera pairing:
+Each fusion thread logs a line every `STATS_INTERVAL` seconds (`0` disables), prefixed with the pipeline: `fusion/radar` or `fusion/lidar` for point-cloud scans and pairing, and `fusion/model cube↔camera` for the radar-cube and camera pairing:
 
 ```text
-[fusion/radar] paired=118 too_far=0 missing=2 grid_too_far=0 grid_missing=0 delta p50=-4.1ms max=12.0ms grid_delta p50=-144.1ms max=181.0ms wait p50=0.0ms max=50.0ms latency p50=121.3ms max=140.2ms
-[fusion/model cube↔camera] paired=100 too_far=0 missing=0 stale=0 delta p50=-3.0ms max=16.0ms wait p50=0.0ms max=0.0ms latency p50=125.0ms max=150.1ms
+[fusion/radar] paired=118 too_far=0 missing=2 grid_too_far=0 grid_missing=0 received=123 skipped=2 published=120 failed=1 delta p50=-4.1ms p95=9.8ms max=12.0ms grid_delta p50=-144.1ms p95=172.4ms max=181.0ms wait p50=0.0ms p95=48.7ms max=50.0ms latency p50=121.3ms p95=133.0ms max=140.2ms work p50=12.6ms p95=19.9ms max=27.3ms
+[fusion/model cube↔camera] paired=100 too_far=0 missing=0 stale=0 delta p50=-3.0ms p95=14.0ms max=16.0ms wait p50=0.0ms p95=0.0ms max=0.0ms latency p50=125.0ms p95=141.7ms max=150.1ms
 ```
 
 | Field | Meaning |
@@ -334,11 +367,19 @@ Each fusion thread logs a line every `STATS_INTERVAL` seconds (`0` disables), pr
 | `too_far` | Selections whose nearest candidate was farther than `MAX_TEMPORAL_DELTA`, so the input was skipped. Persistent counts mean the inputs are in different clock domains or a service is stalled. |
 | `missing` | Nothing buffered to pair with (nothing yet, or every entry aged out). Not counted when `VISION_MODEL_TOPIC` is empty. |
 | `grid_too_far`, `grid_missing` | The same for fusion-grid selections against `MAX_GRID_DELTA`. Point-cloud lines only. |
+| `received` | Point clouds taken from the subscriber. Always `skipped` + `published` + `failed`. Point-cloud lines only, as are the next three. |
+| `skipped` | Point clouds discarded unread because a newer one was already waiting when the thread came back for the next. |
+| `published` | Point clouds processed, with the output cloud handed to Zenoh without an error. The results of publishing `fusion/boxes3d` and the grid don't count. An output cloud that Zenoh drops on the way to a subscriber still counts. With an empty output topic it counts the processed clouds. |
+| `failed` | Point clouds that could not be read, that arrived before the camera info, or whose output cloud Zenoh refused. Each is logged. |
 | `stale` | Camera frames skipped because they arrived too long after capture, so their camera buffer may already be overwritten. Cube and camera line only. |
-| `delta` | Signed stamp difference (candidate minus target) of paired selections: median and largest magnitude. |
+| `delta` | Signed stamp difference (candidate minus target) of paired selections: median, and 95th percentile and largest magnitude. |
 | `grid_delta` | The same for paired grids (grid stamp minus point-cloud stamp). |
-| `wait` | Time spent waiting for a sample at or after the target: median and maximum. |
-| `latency` | Receive time minus the point-cloud stamp (cube stamp on the cube and camera line): median and maximum. |
+| `wait` | Time spent waiting for a sample at or after the target: median, 95th percentile and maximum. |
+| `latency` | Receive time minus the point-cloud stamp (cube stamp on the cube and camera line): median, 95th percentile and maximum. |
+| `work` | Time from taking a point cloud to having published it, or to its failure, less its wait for `model/output`: median, 95th percentile and maximum. It covers the `published` and `failed` point clouds, not the `skipped` ones. Point-cloud lines only. |
+| `radius` | The part of `work` spent labelling the detections of classes with a radius, for the scans that had one: median, 95th percentile and maximum. `fusion/lidar` line only, and absent when no scan had one. It leaves out the second set of labels made for LiDAR 3D boxes and occupancy. |
+
+The counters cover the interval since the last line. The delay summaries cover the last 256 samples of that interval. `skipped` counts the scans lost to long turns. A scan that arrives during a turn waits for the next one, and is `skipped` only when another scan arrives in the same turn.
 
 Warnings name the topics and the difference: `[<pipeline>] model/output stamp is … s from the point cloud`, separately `[<pipeline>] fusion grid stamp is … s from the point cloud`, and for the cube pairing `<radar cube topic> and <camera topic> stamps differ by …`. Each is logged the first time its limit is exceeded, and again at most once per stats interval while skips continue; with `STATS_INTERVAL=0` each is logged once per run. The stale-conversion warning follows the same rule.
 
@@ -362,30 +403,46 @@ All messages use **ROS2 CDR (Common Data Representation)** serialization.
 | `model/info` | `edgefirst_msgs/ModelInfo` | Model info for dynamic label resolution |
 | `camera/info` | `sensor_msgs/CameraInfo` | Camera calibration parameters |
 | `tf_static` | `geometry_msgs/TransformStamped` | Static coordinate transforms |
+| `tf` | `geometry_msgs/TransformStamped` | `base_link` to `base_footprint`, the level floor for [Class Radius](#class-radius). Other transforms are ignored. Subscribed only when LiDAR fusion is enabled and a class has a radius |
 
 ### Output Messages
 
 | Topic | Type | Description |
 |-------|------|-------------|
 | `fusion/radar` | `sensor_msgs/PointCloud2` | Radar PCD with vision_class + instance_id fields |
-| `fusion/lidar` | `sensor_msgs/PointCloud2` | LiDAR PCD with vision_class + instance_id fields |
+| `fusion/lidar` | `sensor_msgs/PointCloud2` | LiDAR PCD with vision_class + instance_id + reflect fields |
 | `fusion/occupancy` | `sensor_msgs/PointCloud2` | Occupancy grid as point cloud |
 | `fusion/boxes3d` | `edgefirst_msgs/Detect` | 3D bounding boxes from clustered points |
 | `fusion/model_output` | `edgefirst_msgs/Mask` | Raw ML model grid output |
 | `fusion/model_output/tracked` | `edgefirst_msgs/Mask` | Tracked ML model grid (with `--track`) |
 
+### Send Queue
+
+Every output topic is published at Zenoh's `Data` priority with `Drop` congestion control. Each subscriber's link queues up to 16 Zenoh batches of at most 64 KiB at that priority, set in the Zenoh `Config` built by `args.rs`; the other priorities keep Zenoh's default of 2. A message larger than a batch is sent as fragments, one batch each: a `fusion/lidar` cloud of 28,000 points at 21 bytes takes 9. A message that needs more than 16 is still sent, but waits for the link to drain while it is queued. When a link's queue is full and does not drain in time, Zenoh drops the message for that link only, without an error. Batches are allocated when first used, up to 1 MiB a link.
+
 ### Enriched Point Cloud Fields
 
-The fusion output adds classification fields to input point clouds. Each output cloud has the source cloud's stamp and frame, the same number of points in the same order, and `height` 1, so the class of source point `i` is output point `i`. When fusion falls behind it processes the newest source cloud and skips the others, so some source clouds have no output. Without a fusion model (late fusion), every message uses this layout:
+The fusion output adds classification fields to input point clouds. Each output cloud has the source cloud's stamp and frame, the same number of points in the same order, and `height` 1, so the class of source point `i` is output point `i`. When fusion falls behind it processes the newest source cloud and skips the others, so some source clouds have no output. Without a fusion model (late fusion), every message uses this layout, 21 bytes per point on `fusion/lidar` and 20 on `fusion/radar`:
 
-| Field | Type | Description |
-|-------|------|-------------|
-| `x`, `y`, `z` | FLOAT32 | 3D coordinates (unchanged from source, in the original sensor frame) |
-| `vision_class` | UINT16 | Index of the class in the model labels, 255 = no class |
-| `instance_id` | UINT16 | Instance identifier (0 = no instance) |
-| `track_id` | UINT32 | Track hash (0 = untracked) |
+| Field | Offset | Type | Description |
+|-------|--------|------|-------------|
+| `x`, `y`, `z` | 0, 4, 8 | FLOAT32 | 3D coordinates (unchanged from source, in the original sensor frame) |
+| `vision_class` | 12 | UINT16 | Index of the class in the model labels, 255 = no class |
+| `instance_id` | 14 | UINT16 | Instance identifier (0 = no instance) |
+| `track_id` | 16 | UINT32 | Track hash (0 = untracked) |
+| `reflect` | 20 | UINT8 | Reflectivity, `fusion/lidar` only |
 
-> **Note:** When a fusion model is configured (early/mid fusion), every message instead uses a 16-byte layout with fusion_class(u8), vision_class(u8), and instance_id(u16), and no `track_id`.
+When a fusion model is configured (early/mid fusion), every message instead uses this layout, 17 bytes per point on `fusion/lidar` and 16 on `fusion/radar`:
+
+| Field | Offset | Type | Description |
+|-------|--------|------|-------------|
+| `x`, `y`, `z` | 0, 4, 8 | FLOAT32 | 3D coordinates (unchanged from source, in the original sensor frame) |
+| `fusion_class` | 12 | UINT8 | Class from the fusion model |
+| `vision_class` | 13 | UINT8 | Index of the class in the model labels, 255 = no class |
+| `instance_id` | 14 | UINT16 | Instance identifier (0 = no instance) |
+| `reflect` | 16 | UINT8 | Reflectivity, `fusion/lidar` only |
+
+`reflect` is always present on `fusion/lidar`. It is the source point's `reflect` value, unchanged, when the source cloud has a `UINT8` field of that name with a count of 1 that fits inside its `point_step`, and 0 for every point otherwise. Its meaning depends on the sensor. Points are packed without padding, so consumers find fields by name and step through points by `point_step`.
 
 ---
 

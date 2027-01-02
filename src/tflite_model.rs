@@ -621,7 +621,7 @@ async fn load_radar_only_inputs(
     let sample = {
         let sub_radarcube = ctx.sub_radarcube.expect("radar path has a cube subscriber");
         match drain_recv(sub_radarcube, ctx.timeout_radarcube).await {
-            Some(v) => v,
+            Some((v, _)) => v,
             None => return Ok(None),
         }
     };
@@ -918,7 +918,7 @@ async fn load_camera_frame(
     img_mgr: &ImageManager,
     dest: &mut Image,
 ) -> Option<u64> {
-    let sample = drain_recv(sub_camera, timeout_camera).await?;
+    let (sample, _) = drain_recv(sub_camera, timeout_camera).await?;
 
     let cam_frame = match info_span!("camera_deserialize")
         .in_scope(|| CameraFrame::from_cdr(sample.payload().to_bytes().to_vec()))
