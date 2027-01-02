@@ -3898,7 +3898,11 @@ mod tests {
                     put(BASE_LINK_FRAME_ID, BASE_FOOTPRINT_FRAME_ID, 0.5)
                         .await
                         .unwrap();
-                    tokio::time::sleep(Duration::from_millis(100)).await;
+                    let deadline = Instant::now() + Duration::from_secs(10);
+                    while rig.data.floor.lock().unwrap().is_none() {
+                        assert!(Instant::now() < deadline, "no floor at the deadline");
+                        tokio::time::sleep(Duration::from_millis(5)).await;
+                    }
                 }
                 2 => {
                     let mut floor = rig.data.floor.lock().unwrap();
