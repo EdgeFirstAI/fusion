@@ -113,8 +113,9 @@ impl ClassRadii {
 
     /// Radii by class index in `labels`, matched ignoring letter case. No
     /// class has a radius while `labels` is `None` or empty, which is logged
-    /// each time it changes. Logs the configured labels that are not in
-    /// `labels` each time `labels` changes to a list that is not empty.
+    /// each time it changes. Logs the configured labels that are not in the
+    /// first 255 of `labels` each time `labels` changes to a list that is not
+    /// empty.
     pub fn update(&mut self, labels: Option<&[String]>) -> &RadiusTable {
         if self.radii.is_empty() {
             return &RadiusTable::NONE;
@@ -133,7 +134,8 @@ impl ClassRadii {
         let unknown = self.resolve(labels);
         if !unknown.is_empty() {
             warn!(
-                "CLASS_RADIUS has labels the model does not have, which are ignored: {}",
+                "CLASS_RADIUS has labels that are not among the model's first {UNCLASSIFIED}, which \
+                 are ignored: {}",
                 unknown.join(", ")
             );
         }
@@ -147,7 +149,8 @@ impl ClassRadii {
     }
 
     /// Rebuild the table if `labels` changed, and return the configured labels
-    /// that are missing from the new `labels`, or none when it is empty.
+    /// that are missing from the first 255 of the new `labels`, or none when it
+    /// is empty.
     fn resolve(&mut self, labels: &[String]) -> Vec<String> {
         if self.labels == labels {
             return Vec::new();
@@ -158,9 +161,10 @@ impl ClassRadii {
         let mut unknown = Vec::new();
         for (label, radius) in &self.radii {
             let mut known = false;
-            for (i, _) in lower.iter().enumerate().filter(|(_, l)| *l == label) {
+            let classes = lower.iter().take(UNCLASSIFIED as usize).enumerate();
+            for (i, _) in classes.filter(|(_, l)| *l == label) {
                 known = true;
-                self.table.0[i.min(UNCLASSIFIED as usize - 1)] = Some(*radius);
+                self.table.0[i] = Some(*radius);
             }
             if !known && !labels.is_empty() {
                 unknown.push(label.clone());
@@ -1078,6 +1082,19 @@ mod tests {
         let states = [false, true, true, false, false];
         let reported = states.map(|known| classes.note_labels(known));
         assert_eq!(reported, [false, true, false, true, false]);
+    }
+
+    #[test]
+    fn a_label_without_a_class_index_has_no_radius() {
+        let mut labels: Vec<String> = (0..300).map(|i| format!("class{i}")).collect();
+        for (i, found) in [(254, true), (255, false), (299, false)] {
+            labels[i] = "person".into();
+            let mut classes = ClassRadii::new(vec![("person".into(), 0.5)]);
+            assert_eq!(classes.resolve(&labels).is_empty(), found, "{i}");
+            assert_eq!(classes.table.contains(254), found, "{i}");
+            assert_eq!(classes.table.is_empty(), !found, "{i}");
+            labels[i] = format!("class{i}");
+        }
     }
 
     #[test]

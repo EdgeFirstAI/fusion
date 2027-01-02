@@ -230,7 +230,7 @@ A detection box or mask also covers the wall and floor behind an object. For eac
 | `chair=0.6` | Chairs 0.6 m. People have no radius |
 | `none` | Off |
 
-Labels are those of the model, in any letter case. One the model does not have is ignored with a warning. Until the labels arrive on `model/info`, and always when `MODEL_INFO_TOPIC` is empty or the model lists no labels, no class has a radius and every point a detection covers is labelled; the log says so when it starts and when it ends. Metres are a plain decimal number from 0.1 to 3.0. A malformed entry, a repeated label or a number out of range stops the service at startup with a message naming the entry. Classes without a radius are labelled as before.
+Labels are those of the model, in any letter case. One that is not among the model's first 255 labels is ignored with a warning. Until the labels arrive on `model/info`, and always when `MODEL_INFO_TOPIC` is empty or the model lists no labels, no class has a radius and every point a detection covers is labelled; the log says so when it starts and when it ends. Metres are a plain decimal number from 0.1 to 3.0. A malformed entry, a repeated label or a number out of range stops the service at startup with a message naming the entry. Classes that are not listed have no radius.
 
 Leaving out the floor and filling in missed points need the `base_link` to `base_footprint` transform that the navigation costmap publishes on `tf`, and the LiDAR's own transform on `tf_static`. Without either, labels are only trimmed to the radius, and can include some floor.
 
