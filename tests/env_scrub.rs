@@ -24,8 +24,8 @@ const TEST_NAME: &str = "empty_env_is_treated_as_unset";
 
 const ARGV: [&str; 1] = ["edgefirst-fusion"];
 
-/// Scrubbed to their defaults: numeric, boolean, and integer arguments.
-const SCRUBBED: [&str; 3] = ["MAX_MODEL_AGE", "LOGITS", "THRESHOLD"];
+/// Scrubbed to their defaults: numeric, boolean, integer and list arguments.
+const SCRUBBED: [&str; 4] = ["MAX_MODEL_AGE", "LOGITS", "THRESHOLD", "CLASS_RADIUS"];
 
 /// In `KEEP`: the empty "leave empty to disable" sentinel must survive.
 const KEPT: &str = "LIDAR_OUTPUT_TOPIC";
@@ -134,6 +134,7 @@ fn main() {
     assert_eq!(args.max_model_age, 0.5);
     assert!(args.logits);
     assert_eq!(args.threshold, 1);
+    assert_eq!(args.class_radius, "person=0.5");
     assert_eq!(args.lidar_output_topic, "");
     println!("env_scrub: ok");
 }

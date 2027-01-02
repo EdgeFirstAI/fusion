@@ -103,6 +103,9 @@ pub struct PairStats {
     /// Time from taking a point cloud to the end of its processing, less the
     /// wait recorded by `record_wait`.
     pub work_ns: DelayStats,
+    /// Time labelling the objects of classes with a radius, for the point
+    /// clouds that had one.
+    pub radius_ns: DelayStats,
     /// Wait recorded since the last `record_work`.
     scan_wait: Duration,
     /// Receive wall time − point-cloud stamp.
@@ -129,6 +132,7 @@ impl PairStats {
             grid_delta_ns: DelayStats::new("grid_delta"),
             waited_ns: DelayStats::new("wait"),
             work_ns: DelayStats::new("work"),
+            radius_ns: DelayStats::new("radius"),
             scan_wait: Duration::ZERO,
             latency_ns: DelayStats::new("latency"),
         }
@@ -158,6 +162,11 @@ impl PairStats {
             .record_ns(duration_ns(elapsed.saturating_sub(wait)));
     }
 
+    /// Record the time spent labelling the objects of classes with a radius.
+    pub fn record_radius(&mut self, elapsed: Duration) {
+        self.radius_ns.record_ns(duration_ns(elapsed));
+    }
+
     fn line(&self, label: &str) -> String {
         let mut line = format!(
             "[{label}] paired={} too_far={} missing={}",
@@ -182,6 +191,7 @@ impl PairStats {
             &self.waited_ns,
             &self.latency_ns,
             &self.work_ns,
+            &self.radius_ns,
         ];
         for summary in delays.iter().filter_map(|s| s.summary()) {
             line.push(' ');
@@ -214,6 +224,7 @@ impl PairStats {
         self.waited_ns.clear();
         self.latency_ns.clear();
         self.work_ns.clear();
+        self.radius_ns.clear();
     }
 }
 
@@ -325,6 +336,7 @@ mod tests {
         s.grid_delta_ns.record_ns(1);
         s.record_wait(Duration::from_millis(1));
         s.record_work(Duration::from_millis(2));
+        s.record_radius(Duration::from_millis(1));
         s.log_and_reset("test");
         assert_eq!((s.paired, s.too_far, s.missing), (0, 0, 0));
         assert_eq!((s.grid_too_far, s.grid_missing), (0, 0));
@@ -335,6 +347,7 @@ mod tests {
         assert_eq!((s.published, s.failed), (0, 0));
         assert!(s.waited_ns.summary().is_none());
         assert!(s.work_ns.summary().is_none());
+        assert!(s.radius_ns.summary().is_none());
     }
 
     #[test]
@@ -370,6 +383,12 @@ mod tests {
             "{line}"
         );
         assert!(!line.contains("stale"), "{line}");
+        s.record_radius(Duration::from_micros(1500));
+        let line = s.line("fusion/lidar");
+        assert!(
+            line.ends_with("radius p50=1.5ms p95=1.5ms max=1.5ms"),
+            "{line}"
+        );
     }
 
     #[test]

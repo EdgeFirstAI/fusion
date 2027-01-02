@@ -204,6 +204,7 @@ edgefirst-fusion --help
 
 - `--max-model-age <SECS>` - Warn when the newest model output was received more than this long ago (default: `0.5`, 0 = disabled). A liveness check on receive time; it does not affect pairing.
 - `--background-index <INT>` - Semantic-segmentation background class (`-1` = last channel, default)
+- `--class-radius <LABEL=METRES,...>` - Radius around each detected object within which LiDAR points take its class (default: `person=0.5`). See [Class Radius](#class-radius)
 
 **Temporal Pairing:**
 
@@ -216,7 +217,26 @@ See [Timestamps and Temporal Alignment](ARCHITECTURE.md#timestamps-and-temporal-
 - `--camera-buffer-size <N>` - Converted camera frames buffered for radar-cube pairing. A cube arrives 110-150 ms after its stamp, so its frame is several frames back (default: `8`)
 - `--radar-time-offset <SECS>` - Added to the radar point-cloud stamp to form the `model/output` pairing target. May be negative (default: `0.0`)
 - `--lidar-time-offset <SECS>` - Added to the LiDAR point-cloud stamp (start of sweep) to form the `model/output` pairing target. May be negative (default: `0.0`)
-- `--stats-interval <SECS>` - Seconds between statistics log lines, 0 = disabled (default: `10.0`). Each point-cloud line counts the scans received, skipped, published and failed, and gives the median, 95th percentile and maximum of the pairing, wait, latency and work times. See [Statistics](ARCHITECTURE.md#statistics) for every field
+- `--stats-interval <SECS>` - Seconds between statistics log lines, 0 = disabled (default: `10.0`). Each point-cloud line counts the scans received, skipped, published and failed, and gives the median, 95th percentile and maximum of the pairing, wait, latency, work and class-radius times. See [Statistics](ARCHITECTURE.md#statistics) for every field
+
+#### Class Radius
+
+A detection box or mask also covers the wall and floor behind an object. For each class listed in `CLASS_RADIUS`, `fusion/lidar` labels the points of the object itself: those within the radius of its centre, including the ones the detection narrowly missed. The setting decides which points get a class label and nothing else.
+
+| Value | Meaning |
+|-------|---------|
+| `person=0.5` | People, 0.5 m (the default, also used when the value is empty) |
+| `Person=0.4, chair=0.6` | People 0.4 m, chairs 0.6 m |
+| `chair=0.6` | Chairs 0.6 m. People have no radius |
+| `none` | Off |
+
+Labels are those of the model, in any letter case. One the model does not have is ignored with a warning. Until the labels arrive on `model/info`, and always when `MODEL_INFO_TOPIC` is empty or the model lists no labels, no class has a radius and every point a detection covers is labelled; the log says so when it starts and when it ends. Metres are a plain decimal number from 0.1 to 3.0. A malformed entry, a repeated label or a number out of range stops the service at startup with a message naming the entry. Classes without a radius are labelled as before.
+
+Leaving out the floor and filling in missed points need the `base_link` to `base_footprint` transform that the navigation costmap publishes on `tf`, and the LiDAR's own transform on `tf_static`. Without either, labels are only trimmed to the radius, and can include some floor.
+
+That transform must be right. The costmap builds it from its `MOUNTING_HEIGHT`, which must be the height of `base_link` above the floor, and from its levelling. When it places the floor 0.10 m or more too low at the object, floor points beside the object can take its class. That is a `MOUNTING_HEIGHT` 0.10 m too large, or a level error or rising ramp of 2.3° for an object 2.5 m away and 1° at 6 m. When it places the floor too high, as with a `MOUNTING_HEIGHT` that is too small, the object's lowest points are left out.
+
+Missed points are filled in only next to the ones the detection found, so the nearest part of something that touches the object can take its class too, up to about 0.2 m, unless another detection already labelled it. See [Class Radius](ARCHITECTURE.md#class-radius) for the rule.
 
 **Tracking Configuration:**
 
@@ -315,6 +335,8 @@ fusion/
 │   ├── tflite_model.rs   # TFLite model loading and inference
 │   ├── mask.rs            # Segmentation mask processing, flood fill
 │   ├── pcd.rs             # Point cloud parsing and serialization
+│   ├── radius.rs         # Class labels within a radius of each object
+│   ├── radius_scenes.rs  # Ray-cast scenes that test the class radius
 │   ├── transform.rs       # 3D-to-2D projection, coordinate transforms
 │   ├── simd.rs           # NEON SIMD kernels (aarch64) with scalar fallback
 │   ├── tracker.rs         # ByteTrack multi-object tracker

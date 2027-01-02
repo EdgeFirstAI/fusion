@@ -37,7 +37,15 @@ pub struct FusionFrame {
     pub fusion_class: Vec<u8>,
     pub instance_id: Vec<u16>,
     pub track_id: Vec<u32>,
+    // Labels for the outputs built from whole objects, when they differ from
+    // vision_class and instance_id
+    object_labels: Option<LabelBuffers>,
+    // Buffers that set_aside_object_labels uses
+    spare_labels: LabelBuffers,
 }
+
+/// Class and instance of every point.
+pub type LabelBuffers = (Vec<u8>, Vec<u16>);
 
 impl FusionFrame {
     /// Create a new frame with pre-allocated capacity.
@@ -55,6 +63,45 @@ impl FusionFrame {
             fusion_class: vec![UNCLASSIFIED; capacity],
             instance_id: vec![0; capacity],
             track_id: vec![0; capacity],
+            object_labels: None,
+            spare_labels: LabelBuffers::default(),
+        }
+    }
+
+    /// Move the class and instance of every point to `object_labels`, leaving
+    /// every point with no class, instance or track.
+    pub fn set_aside_object_labels(&mut self) {
+        let (mut classes, mut instances) = std::mem::take(&mut self.spare_labels);
+        classes.clear();
+        classes.resize(self.vision_class.len(), UNCLASSIFIED);
+        instances.clear();
+        instances.resize(self.instance_id.len(), 0);
+        self.object_labels = Some((
+            std::mem::replace(&mut self.vision_class, classes),
+            std::mem::replace(&mut self.instance_id, instances),
+        ));
+        self.track_id.fill(0);
+    }
+
+    /// Give the frame buffers for [`Self::set_aside_object_labels`] to use.
+    pub fn lend_label_buffers(&mut self, buffers: LabelBuffers) {
+        self.spare_labels = buffers;
+    }
+
+    /// Take buffers to lend to the next frame: the labels set aside, or else
+    /// the buffers lent to this one.
+    pub fn take_label_buffers(&mut self) -> LabelBuffers {
+        self.object_labels
+            .take()
+            .unwrap_or_else(|| std::mem::take(&mut self.spare_labels))
+    }
+
+    /// Class and instance of every point for the 3D boxes and the occupancy
+    /// grid: the labels last set aside, or else the point's own.
+    pub fn object_labels(&self) -> (&[u8], &[u16]) {
+        match &self.object_labels {
+            Some((classes, instances)) => (classes, instances),
+            None => (&self.vision_class, &self.instance_id),
         }
     }
 
@@ -1043,5 +1090,32 @@ mod tests {
                 0x80,
             ]
         );
+    }
+
+    #[test]
+    fn lent_label_buffers_hold_the_labels_after_the_others_are_set_aside() {
+        let mut frame = FusionFrame::new(3);
+        frame.vision_class.fill(4);
+        frame.instance_id.fill(5);
+        frame.track_id.fill(6);
+        let own = frame.vision_class.as_ptr();
+        let lent = (vec![9; 8], vec![9; 8]);
+        let lent_at = lent.0.as_ptr();
+        frame.lend_label_buffers(lent);
+        frame.set_aside_object_labels();
+
+        assert_eq!(frame.vision_class, [UNCLASSIFIED; 3]);
+        assert_eq!(frame.instance_id, [0; 3]);
+        assert_eq!(frame.track_id, [0; 3]);
+        assert_eq!(frame.vision_class.as_ptr(), lent_at);
+        assert_eq!(frame.object_labels(), (&[4; 3][..], &[5; 3][..]));
+
+        let taken = frame.take_label_buffers();
+        assert_eq!(taken.0.as_ptr(), own);
+
+        let mut unused = FusionFrame::new(3);
+        unused.lend_label_buffers(taken);
+        assert_eq!(unused.object_labels().0, [UNCLASSIFIED; 3]);
+        assert_eq!(unused.take_label_buffers().0.as_ptr(), own);
     }
 }

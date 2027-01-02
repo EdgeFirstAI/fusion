@@ -11,17 +11,19 @@ use edgefirst_schemas::{
 };
 use fusion_model::spawn_fusion_model_thread;
 use grid::SharedGrid;
-use log::{error, trace, warn};
+use log::{error, info, trace, warn};
 use mask::{mask_instance, process_mask, resolve_box_label, Box2D, ProcessedMask, UNCLASSIFIED};
 use pcd::{
     parse_pcd, serialize_classes, serialize_grid, serialize_late_fusion, CloudHeader, FusionFrame,
+    LabelBuffers,
 };
+use radius::{ClassRadii, Floor, Instance, RadiusPainter, RadiusTable, Region, SharedFloor};
 use std::{
     collections::HashMap,
     hash::Hash,
     sync::Arc,
     thread::{self, JoinHandle},
-    time::Duration,
+    time::{Duration, Instant},
 };
 use sync::{Selection, SyncedTopic};
 use tokio::{join, sync::Mutex};
@@ -29,7 +31,7 @@ use tracing::{instrument, level_filters::LevelFilter};
 use tracing_subscriber::{layer::SubscriberExt as _, Layer as _, Registry};
 use tracker::{ByteTrack, ByteTrackSettings, TrackerBox};
 use tracy_client::frame_mark;
-use transform::transform_and_project_points;
+use transform::{isometry_from_transform, transform_and_project_points};
 use zenoh::{
     bytes::{Encoding, ZBytes},
     handlers::FifoChannelHandler,
@@ -47,6 +49,9 @@ mod image;
 mod kalman;
 mod mask;
 mod pcd;
+mod radius;
+#[cfg(test)]
+mod radius_scenes;
 mod simd;
 mod stamp;
 mod stats;
@@ -56,18 +61,38 @@ mod tracker;
 mod transform;
 
 const BASE_LINK_FRAME_ID: &str = "base_link";
+const BASE_FOOTPRINT_FRAME_ID: &str = "base_footprint";
 
 type SharedModelOutput = Arc<SyncedTopic<Model<Vec<u8>>>>;
 
 /// Data loaded from a single point cloud frame: the cloud header, parsed frame,
 /// sensor-to-base transform, camera-to-base transform, and camera intrinsics.
+/// The model's labels by class index, if any were received.
+type SharedLabels = Arc<std::sync::Mutex<Option<Arc<[String]>>>>;
+
+/// A point cloud, the transforms from `base_link` to its sensor, or `None` when
+/// unknown, and to the camera, and the camera's calibration.
 type LoadedFrame = (
     CloudHeader,
     FusionFrame,
-    Transform,
+    Option<Transform>,
     Transform,
     CameraInfo<Vec<u8>>,
 );
+
+const IDENTITY: Transform = Transform {
+    translation: Vector3 {
+        x: 0.0,
+        y: 0.0,
+        z: 0.0,
+    },
+    rotation: Quaternion {
+        x: 0.0,
+        y: 0.0,
+        z: 0.0,
+        w: 1.0,
+    },
+};
 
 const FUSION_CLASS: &str = "fusion_class";
 const INSTANCE_ID: &str = "instance_id";
@@ -180,7 +205,7 @@ async fn run() {
         None
     };
 
-    let model_labels: Arc<Mutex<Option<Vec<String>>>> = Arc::new(Mutex::new(None));
+    let model_labels = SharedLabels::default();
     let _model_info_sub = if !args.model_info_topic.is_empty() {
         let cb = model_labels_callback(model_labels.clone());
         Some(
@@ -201,6 +226,19 @@ async fn run() {
         .callback_mut(tf_static_cb)
         .await
         .expect("Failed to declare Zenoh subscriber");
+
+    let floor = SharedFloor::default();
+    let _floor_sub = if args.class_radius_enabled() {
+        Some(
+            session
+                .declare_subscriber("tf")
+                .callback_mut(floor_callback(floor.clone()))
+                .await
+                .expect("Failed to declare Zenoh subscriber"),
+        )
+    } else {
+        None
+    };
 
     let grid: SharedGrid = Arc::new(SyncedTopic::new("fusion/grid", 4));
     let fusion_model_handle =
@@ -265,6 +303,7 @@ async fn run() {
         tf_static: transform.clone(),
         grid: grid.clone(),
         model_info: model_labels.clone(),
+        floor: floor.clone(),
     };
 
     let data_lidar = Mutexes {
@@ -273,6 +312,7 @@ async fn run() {
         tf_static: transform,
         grid,
         model_info: model_labels,
+        floor,
     };
 
     if let Some(gp) = grid_publ {
@@ -418,7 +458,8 @@ async fn select_grid(
     }
 }
 
-fn model_labels_callback(labels: Arc<Mutex<Option<Vec<String>>>>) -> impl FnMut(Sample) {
+/// Keep the labels of the latest model info.
+fn model_labels_callback(labels: SharedLabels) -> impl FnMut(Sample) {
     move |s: Sample| {
         let info = match ModelInfo::from_cdr(s.payload().to_bytes().to_vec()) {
             Ok(v) => v,
@@ -427,9 +468,8 @@ fn model_labels_callback(labels: Arc<Mutex<Option<Vec<String>>>>) -> impl FnMut(
                 return;
             }
         };
-        if let Ok(mut guard) = labels.try_lock() {
-            *guard = Some(info.labels().into_iter().map(str::to_string).collect());
-        }
+        let new = info.labels().into_iter().map(str::to_string).collect();
+        *labels.lock().unwrap_or_else(|e| e.into_inner()) = Some(new);
     }
 }
 
@@ -453,6 +493,27 @@ fn tf_static_callback(
                 ),
                 new_transform.transform(),
             );
+        }
+    }
+}
+
+/// Keep the latest usable transform from `base_link` to `base_footprint`, with
+/// the time it was received. Transforms between other frames are ignored.
+fn floor_callback(floor: SharedFloor) -> impl FnMut(Sample) {
+    move |s: Sample| {
+        let received = Instant::now();
+        let msg = match TransformStamped::from_cdr(s.payload().to_bytes().to_vec()) {
+            Ok(v) => v,
+            Err(e) => {
+                error!("Failed to deserialize message: {e:?}");
+                return;
+            }
+        };
+        if msg.frame_id() != BASE_LINK_FRAME_ID || msg.child_frame_id() != BASE_FOOTPRINT_FRAME_ID {
+            return;
+        }
+        if let Some(new) = Floor::new(&msg.transform(), received) {
+            *floor.lock().unwrap_or_else(|e| e.into_inner()) = Some(new);
         }
     }
 }
@@ -543,7 +604,8 @@ pub struct Mutexes {
     info: Arc<Mutex<Option<CameraInfo<Vec<u8>>>>>,
     tf_static: Arc<Mutex<HashMap<(String, String), Transform>>>,
     grid: SharedGrid,
-    model_info: Arc<Mutex<Option<Vec<String>>>>,
+    model_info: SharedLabels,
+    floor: SharedFloor,
 }
 
 fn setup_bins(bins: &mut Vec<Vec<Bin>>, args: &Args) {
@@ -587,25 +649,11 @@ async fn load_data(msg: &Sample, data: &Mutexes) -> Result<LoadedFrame, String> 
         .lock()
         .await
         .get(&(BASE_LINK_FRAME_ID.to_owned(), pcd_frame_id.clone()))
-        .map_or_else(
-            || {
-                warn!("Did not find transform from base_link to {}", pcd_frame_id);
-                Transform {
-                    translation: Vector3 {
-                        x: 0.0,
-                        y: 0.0,
-                        z: 0.0,
-                    },
-                    rotation: Quaternion {
-                        x: 0.0,
-                        y: 0.0,
-                        z: 0.0,
-                        w: 1.0,
-                    },
-                }
-            },
-            |v| *v,
-        );
+        .copied()
+        .or_else(|| {
+            warn!("Did not find transform from base_link to {}", pcd_frame_id);
+            (pcd_frame_id == BASE_LINK_FRAME_ID).then_some(IDENTITY)
+        });
 
     let cam_info_cdr = {
         let guard = data.info.lock().await;
@@ -624,25 +672,11 @@ async fn load_data(msg: &Sample, data: &Mutexes) -> Result<LoadedFrame, String> 
         .lock()
         .await
         .get(&(BASE_LINK_FRAME_ID.to_owned(), cam_frame_id.clone()))
-        .map_or_else(
-            || {
-                warn!("Did not find transform from base_link to {cam_frame_id}");
-                Transform {
-                    translation: Vector3 {
-                        x: 0.0,
-                        y: 0.0,
-                        z: 0.0,
-                    },
-                    rotation: Quaternion {
-                        x: 0.0,
-                        y: 0.0,
-                        z: 0.0,
-                        w: 1.0,
-                    },
-                }
-            },
-            |v| *v,
-        );
+        .copied()
+        .unwrap_or_else(|| {
+            warn!("Did not find transform from base_link to {cam_frame_id}");
+            IDENTITY
+        });
 
     Ok((header, frame, transform, cam_transform, cam_info))
 }
@@ -651,7 +685,7 @@ async fn load_data(msg: &Sample, data: &Mutexes) -> Result<LoadedFrame, String> 
 #[allow(clippy::too_many_arguments)]
 async fn fusion(
     frame: &mut FusionFrame,
-    transform: Transform,
+    transform: Option<Transform>,
     cam_transform: Transform,
     cam_info: &CameraInfo<Vec<u8>>,
     args: &Args,
@@ -659,11 +693,13 @@ async fn fusion(
     source: PCDSource,
     header: &CloudHeader,
     stats: &mut stats::PairStats,
+    limiter: &mut RadiusLimiter,
+    object_outputs: ObjectOutputs,
 ) -> HashMap<u32, Vec<usize>> {
     let cam_mtx = cam_info.k().map(|v| v as f32);
     transform_and_project_points(
         frame,
-        &transform,
+        &transform.unwrap_or(IDENTITY),
         &cam_transform,
         &cam_mtx,
         (cam_info.width() as f32, cam_info.height() as f32),
@@ -692,10 +728,31 @@ async fn fusion(
         .await
     };
 
-    let model_labels_guard = data.model_info.lock().await;
-    let labels = model_labels_guard.as_deref();
-    get_vision_class_and_instance(frame, model.as_deref(), &ids, labels, args.background_index);
-    drop(model_labels_guard);
+    let labels = data
+        .model_info
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .clone();
+    let labels = labels.as_deref();
+    let radii = match source {
+        PCDSource::Lidar => limiter.classes.update(labels),
+        _ => &RadiusTable::NONE,
+    };
+    let instances = get_vision_class_and_instance(
+        frame,
+        model.as_deref(),
+        &ids,
+        labels,
+        args.background_index,
+        radii,
+        object_outputs.need_labels(frame.has_clusters()),
+    );
+
+    if !instances.is_empty() {
+        let start = Instant::now();
+        limiter.paint(frame, &instances, transform.as_ref(), &data.floor, start);
+        stats.record_radius(start.elapsed());
+    }
 
     if args.has_fusion_model() {
         // The grid comes from the radar cube, so it pairs on the cloud stamp;
@@ -708,6 +765,93 @@ async fn fusion(
     ids
 }
 
+/// Which outputs built from whole objects a fusion thread publishes.
+#[derive(Debug, Clone, Copy, Default)]
+struct ObjectOutputs {
+    boxes3d: bool,
+    grid: bool,
+}
+
+impl ObjectOutputs {
+    fn of(zenoh: &ZenohCtx) -> Self {
+        Self {
+            boxes3d: zenoh.bbox_publ.is_some(),
+            grid: zenoh.grid_publ.is_some(),
+        }
+    }
+
+    /// True when an output reads the labels of a cloud, `clustered` or not.
+    fn need_labels(self, clustered: bool) -> bool {
+        self.grid || (self.boxes3d && clustered)
+    }
+}
+
+/// Labels the objects of classes with a radius, keeping its buffers and the
+/// availability of the floor from one point cloud to the next.
+struct RadiusLimiter {
+    classes: ClassRadii,
+    painter: RadiusPainter,
+    floor_known: Option<bool>,
+    label_buffers: LabelBuffers,
+}
+
+impl RadiusLimiter {
+    fn new(args: &Args) -> Self {
+        Self {
+            classes: ClassRadii::new(args.class_radii()),
+            painter: RadiusPainter::default(),
+            floor_known: None,
+            label_buffers: LabelBuffers::default(),
+        }
+    }
+
+    /// Label the points of `instances`, using the floor when it is usable at
+    /// `now`. `sensor` is the transform from `base_link` to the point cloud;
+    /// without it the floor is not used.
+    fn paint(
+        &mut self,
+        frame: &mut FusionFrame,
+        instances: &[Instance],
+        sensor: Option<&Transform>,
+        floor: &SharedFloor,
+        now: Instant,
+    ) {
+        let Some(sensor) = sensor else {
+            let sensor = isometry_from_transform(&IDENTITY);
+            self.painter.paint(frame, instances, &sensor, None);
+            return;
+        };
+        let floor = floor
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .filter(|f| f.is_usable(now));
+        if self.note_floor(floor.is_some()) {
+            match floor {
+                Some(_) => info!(
+                    "Received {BASE_LINK_FRAME_ID} to {BASE_FOOTPRINT_FRAME_ID} on tf; class \
+                     labels leave out the floor and fill in the points a detection missed"
+                ),
+                None => warn!(
+                    "No recent {BASE_LINK_FRAME_ID} to {BASE_FOOTPRINT_FRAME_ID} on tf; class \
+                     labels are limited to their radius without knowing the floor, and not \
+                     filled in"
+                ),
+            }
+        }
+        self.painter.paint(
+            frame,
+            instances,
+            &isometry_from_transform(sensor),
+            floor.as_ref(),
+        );
+    }
+
+    /// Record whether the floor is known. Returns true when that is new.
+    fn note_floor(&mut self, known: bool) -> bool {
+        self.floor_known.replace(known) != Some(known)
+    }
+}
+
 /// State a fusion thread keeps from one point cloud to the next.
 struct FusionState {
     bins: Vec<Vec<Bin>>,
@@ -715,6 +859,7 @@ struct FusionState {
     timeout: DrainRecvTimeoutSettings,
     point_tracker: ByteTrack,
     stats: stats::PairStats,
+    limiter: RadiusLimiter,
 }
 
 impl FusionState {
@@ -732,6 +877,7 @@ impl FusionState {
                 track_update: args.track_update,
             }),
             stats: stats::PairStats::point_cloud(),
+            limiter: RadiusLimiter::new(args),
         }
     }
 }
@@ -770,6 +916,7 @@ async fn fusion_turn(
         timeout,
         point_tracker,
         stats,
+        limiter,
     } = state;
 
     let Some((msg, skipped)) = drain_recv(pcd_sub, timeout).await else {
@@ -809,6 +956,7 @@ async fn fusion_turn(
         }
     }
 
+    frame.lend_label_buffers(std::mem::take(&mut limiter.label_buffers));
     let ids = fusion(
         &mut frame,
         transform,
@@ -819,6 +967,8 @@ async fn fusion_turn(
         zenoh.source,
         &header,
         stats,
+        limiter,
+        ObjectOutputs::of(zenoh),
     )
     .await;
 
@@ -833,6 +983,7 @@ async fn fusion_turn(
         *frame_index,
     )
     .await;
+    limiter.label_buffers = frame.take_label_buffers();
     if published {
         stats.published += 1;
     } else {
@@ -952,11 +1103,13 @@ fn parse_box_label(label: &str, labels: Option<&[String]>) -> Option<u8> {
 /// When a point falls inside multiple overlapping boxes, the box with the
 /// smallest squared distance to the point wins.  Equal distances are broken
 /// by iteration order (first box in `detect.boxes` wins), which is
-/// deterministic for a given detection frame.
+/// deterministic for a given detection frame.  Boxes of a class in `radii`
+/// are ignored.
 fn box_fusion_no_cluster(
     frame: &mut FusionFrame,
     boxes: &[DetectBoxView],
     labels: Option<&[String]>,
+    radii: &RadiusTable,
 ) {
     // Pre-resolve labels once per box to avoid repeated parsing/logging per point
     let resolved: Vec<Option<(u8, u16, u32)>> = boxes
@@ -964,6 +1117,7 @@ fn box_fusion_no_cluster(
         .enumerate()
         .map(|(i, b)| {
             parse_box_label(b.label, labels)
+                .filter(|&cls| !radii.contains(cls))
                 .map(|cls| (cls, (i + 1) as u16, hash_track_id(b.track_id)))
         })
         .collect();
@@ -1004,11 +1158,15 @@ fn box_fusion_no_cluster(
     }
 }
 
+/// Assign each cluster to the detection box holding most of its points, among
+/// the boxes where it has the most points of any cluster.  Boxes of a class in
+/// `radii` are ignored.
 fn box_fusion_clustered(
     frame: &mut FusionFrame,
     boxes: &[DetectBoxView],
     clusters: &HashMap<u32, Vec<usize>>,
     labels: Option<&[String]>,
+    radii: &RadiusTable,
 ) {
     // For each cluster, track best box assignment: (class, instance_id, track_id, point_count)
     let mut cluster_assignment: HashMap<u32, (u8, u16, u32, usize)> = HashMap::new();
@@ -1016,7 +1174,8 @@ fn box_fusion_clustered(
     for (box_idx, b) in boxes.iter().enumerate() {
         let half_w = b.width / 2.0;
         let half_h = b.height / 2.0;
-        let Some(label) = parse_box_label(b.label, labels) else {
+        let Some(label) = parse_box_label(b.label, labels).filter(|&cls| !radii.contains(cls))
+        else {
             continue;
         };
         let instance = (box_idx + 1) as u16;
@@ -1060,16 +1219,24 @@ fn box_fusion_clustered(
     }
 }
 
+/// Label the points of every detection whose class is not in `radii`, and
+/// return the detections whose class is. A full-frame mask labels every class
+/// and returns none.
+///
+/// With `keep_object_labels` and a detection to return, `frame.object_labels`
+/// holds the labels of all the detections, as if `radii` were empty.
 fn get_vision_class_and_instance(
     frame: &mut FusionFrame,
     model: Option<&Model<Vec<u8>>>,
     ids: &HashMap<u32, Vec<usize>>,
     labels: Option<&[String]>,
     background_index: i16,
-) {
+    radii: &RadiusTable,
+    keep_object_labels: bool,
+) -> Vec<Instance> {
     let model = match model {
         Some(m) => m,
-        None => return,
+        None => return Vec::new(),
     };
 
     let masks = model.masks();
@@ -1079,32 +1246,108 @@ fn get_vision_class_and_instance(
     if let Some(first_mask) = masks.first() {
         if first_mask.boxed && !boxes.is_empty() {
             // Instance segmentation: per-box masks placed at box coordinates
-            boxed_mask_fusion(frame, &masks, &boxes, labels, ids);
-            return;
+            let prepared = prepare_box_masks(&masks, &boxes, labels);
+            let instances = mask_instances(&prepared, radii);
+            if keep_object_labels && !instances.is_empty() {
+                boxed_mask_fusion(frame, &prepared, ids, &RadiusTable::NONE);
+                frame.set_aside_object_labels();
+            }
+            boxed_mask_fusion(frame, &prepared, ids, radii);
+            return instances;
         } else {
             // Semantic segmentation: process full-frame mask
             let mut mask = ProcessedMask::from_view(first_mask);
             let channels = process_mask(&mut mask);
             if mask.mask.is_empty() || mask.width == 0 || mask.height == 0 {
-                return;
+                return Vec::new();
             }
             if frame.has_clusters() {
                 late_fusion_clustered(frame, &mask, ids, channels, background_index);
             } else {
                 late_fusion_no_cluster(frame, &mask);
             }
-            return;
+            return Vec::new();
         }
     }
 
     // Fallback: detection only (boxes, no masks)
-    if !boxes.is_empty() {
+    if boxes.is_empty() {
+        return Vec::new();
+    }
+    let box_fusion = |frame: &mut FusionFrame, radii: &RadiusTable| {
         if frame.has_clusters() {
-            box_fusion_clustered(frame, &boxes, ids, labels);
+            box_fusion_clustered(frame, &boxes, ids, labels, radii);
         } else {
-            box_fusion_no_cluster(frame, &boxes, labels);
+            box_fusion_no_cluster(frame, &boxes, labels, radii);
+        }
+    };
+    let instances = box_instances(&boxes, labels, radii);
+    if keep_object_labels && !instances.is_empty() {
+        box_fusion(frame, &RadiusTable::NONE);
+        frame.set_aside_object_labels();
+    }
+    box_fusion(frame, radii);
+    instances
+}
+
+/// The detection boxes whose class is in `radii`.
+fn box_instances(
+    boxes: &[DetectBoxView],
+    labels: Option<&[String]>,
+    radii: &RadiusTable,
+) -> Vec<Instance> {
+    if radii.is_empty() {
+        return Vec::new();
+    }
+    boxes
+        .iter()
+        .enumerate()
+        .filter_map(|(i, b)| {
+            let class = resolve_box_label(b.label, labels)?;
+            Some(Instance {
+                class,
+                instance_id: (i + 1) as u16,
+                track_id: hash_track_id(b.track_id),
+                radius: radii.get(class)?,
+                region: Region::Box {
+                    center: (b.center_x, b.center_y),
+                    half_size: (b.width / 2.0, b.height / 2.0),
+                },
+            })
+        })
+        .collect()
+}
+
+/// The per-box masks whose class is in `radii`. A mask of class indices gives
+/// one instance for each class in `radii` that it holds.
+fn mask_instances(prepared: &[Arc<PreparedBoxMask>], radii: &RadiusTable) -> Vec<Instance> {
+    if radii.is_empty() {
+        return Vec::new();
+    }
+    let mut instances = Vec::new();
+    for bm in prepared {
+        let mut held = [false; 256];
+        if bm.argmaxed {
+            bm.mask
+                .iter()
+                .for_each(|&class| held[class as usize] = true);
+        } else {
+            held[bm.class_idx as usize] = true;
+        }
+        for class in 0..UNCLASSIFIED {
+            let Some(radius) = radii.get(class).filter(|_| held[class as usize]) else {
+                continue;
+            };
+            instances.push(Instance {
+                class,
+                instance_id: bm.instance_id,
+                track_id: bm.track_id,
+                radius,
+                region: Region::Mask(bm.clone()),
+            });
         }
     }
+    instances
 }
 
 /// Per-box instance mask data after preprocessing.
@@ -1124,6 +1367,47 @@ struct PreparedBoxMask {
     y1: f32,
 }
 
+impl PreparedBoxMask {
+    /// Mask value at a point in normalized image coordinates, or `None`
+    /// outside the box.
+    fn value_at(&self, u: f32, v: f32) -> Option<u8> {
+        if u < self.x0 || u > self.x1 || v < self.y0 || v > self.y1 {
+            return None;
+        }
+        // Relative position within box [0, 1)
+        let rel_x = ((u - self.x0) / (self.x1 - self.x0)).clamp(0.0, 0.9999);
+        let rel_y = ((v - self.y0) / (self.y1 - self.y0)).clamp(0.0, 0.9999);
+        let mx = (rel_x * self.width as f32) as usize;
+        let my = (rel_y * self.height as f32) as usize;
+        Some(self.mask[my * self.width + mx])
+    }
+
+    /// True when the mask holds `class` at a point inside the image.
+    fn holds(&self, u: f32, v: f32, class: u8) -> bool {
+        check_in_bounds(&u, &v)
+            && self.value_at(u, v).is_some_and(|val| {
+                if self.argmaxed {
+                    val == class
+                } else {
+                    val >= MASK_THRESHOLD
+                }
+            })
+    }
+
+    /// True when the mask holds `class` at a point or at one of the points
+    /// [`MASK_EDGE_TOLERANCE`] around it.
+    fn holds_near(&self, u: f32, v: f32, class: u8) -> bool {
+        let t = MASK_EDGE_TOLERANCE;
+        if !(u >= self.x0 - t && u <= self.x1 + t && v >= self.y0 - t && v <= self.y1 + t) {
+            return false;
+        }
+        self.holds(u, v, class)
+            || EDGE_OFFSETS
+                .iter()
+                .any(|&(sin_a, cos_a)| self.holds(u + t * sin_a, v + t * cos_a, class))
+    }
+}
+
 /// Prepare per-box masks: decompress/argmax, resolve labels, compute box bounds.
 /// For single-channel confidence masks, an unresolved label skips the box.
 /// For argmaxed masks (channels > 1), the class comes from the pixel value
@@ -1132,7 +1416,7 @@ fn prepare_box_masks(
     masks: &[MaskView],
     boxes: &[DetectBoxView],
     labels: Option<&[String]>,
-) -> Vec<PreparedBoxMask> {
+) -> Vec<Arc<PreparedBoxMask>> {
     masks
         .iter()
         .zip(boxes.iter())
@@ -1155,7 +1439,7 @@ fn prepare_box_masks(
             };
             let half_w = det_box.width / 2.0;
             let half_h = det_box.height / 2.0;
-            Some(PreparedBoxMask {
+            Some(Arc::new(PreparedBoxMask {
                 mask: m.mask,
                 width: w,
                 height: h,
@@ -1167,7 +1451,7 @@ fn prepare_box_masks(
                 y0: det_box.center_y - half_h,
                 x1: det_box.center_x + half_w,
                 y1: det_box.center_y + half_h,
-            })
+            }))
         })
         .collect()
 }
@@ -1176,34 +1460,38 @@ fn prepare_box_masks(
 /// treated as background. For multi-channel (argmax) masks, background is 0.
 const MASK_THRESHOLD: u8 = 128;
 
+/// Distance from a per-box mask, in normalized image coordinates, at which a
+/// point still takes its class.
+const MASK_EDGE_TOLERANCE: f32 = 0.02;
+
 /// Maximum depth spread (in meters) within an instance. Points farther than
 /// this from the median depth of the instance are removed.
 const MAX_INSTANCE_DEPTH_SPREAD: f32 = 1.0;
 
 /// Look up the best (highest-confidence) box mask hit for a point at (u,v)
-/// in normalized image coordinates. Returns (class, instance, track).
-fn lookup_point_in_masks(u: f32, v: f32, prepared: &[PreparedBoxMask]) -> (u8, u16, u32) {
+/// in normalized image coordinates, leaving out the classes in `radii`.
+/// Returns (class, instance, track).
+fn lookup_point_in_masks(
+    u: f32,
+    v: f32,
+    prepared: &[Arc<PreparedBoxMask>],
+    radii: &RadiusTable,
+) -> (u8, u16, u32) {
     let mut best_score = 0u8;
     let mut best = (UNCLASSIFIED, 0u16, 0u32);
     for bm in prepared {
-        if u < bm.x0 || u > bm.x1 || v < bm.y0 || v > bm.y1 {
+        let Some(val) = bm.value_at(u, v) else {
             continue;
-        }
-        // Relative position within box [0, 1)
-        let rel_x = ((u - bm.x0) / (bm.x1 - bm.x0)).clamp(0.0, 0.9999);
-        let rel_y = ((v - bm.y0) / (bm.y1 - bm.y0)).clamp(0.0, 0.9999);
-        let mx = (rel_x * bm.width as f32) as usize;
-        let my = (rel_y * bm.height as f32) as usize;
-        let val = bm.mask[my * bm.width + mx];
+        };
         if bm.argmaxed {
             // Argmaxed: val is a class index. First hit wins.
-            if val != UNCLASSIFIED {
+            if val != UNCLASSIFIED && !radii.contains(val) {
                 return (val, bm.instance_id, bm.track_id);
             }
             continue;
         } else {
             // Single-channel confidence: pick highest above threshold.
-            if val >= MASK_THRESHOLD && val > best_score {
+            if val >= MASK_THRESHOLD && val > best_score && !radii.contains(bm.class_idx) {
                 best_score = val;
                 best = (bm.class_idx, bm.instance_id, bm.track_id);
             }
@@ -1251,23 +1539,25 @@ fn filter_depth_outliers(frame: &mut FusionFrame) {
 
 /// Fuse per-box instance masks with projected lidar points.
 /// Each per-box mask is placed at its detection box coordinates in image space.
+/// Classes in `radii` are left out.
 fn boxed_mask_fusion(
     frame: &mut FusionFrame,
-    masks: &[MaskView],
-    boxes: &[DetectBoxView],
-    labels: Option<&[String]>,
+    prepared: &[Arc<PreparedBoxMask>],
     ids: &HashMap<u32, Vec<usize>>,
+    radii: &RadiusTable,
 ) {
-    let prepared = prepare_box_masks(masks, boxes, labels);
-
     if frame.has_clusters() {
-        boxed_mask_fusion_clustered(frame, &prepared, ids);
+        boxed_mask_fusion_clustered(frame, prepared, ids, radii);
     } else {
-        boxed_mask_fusion_no_cluster(frame, &prepared);
+        boxed_mask_fusion_no_cluster(frame, prepared, radii);
     }
 }
 
-fn boxed_mask_fusion_no_cluster(frame: &mut FusionFrame, prepared: &[PreparedBoxMask]) {
+fn boxed_mask_fusion_no_cluster(
+    frame: &mut FusionFrame,
+    prepared: &[Arc<PreparedBoxMask>],
+    radii: &RadiusTable,
+) {
     let n = frame.len;
 
     for i in 0..n {
@@ -1276,7 +1566,7 @@ fn boxed_mask_fusion_no_cluster(frame: &mut FusionFrame, prepared: &[PreparedBox
         if !check_in_bounds(&u, &v) {
             continue;
         }
-        let (cls, inst, trk) = lookup_point_in_masks(u, v, prepared);
+        let (cls, inst, trk) = lookup_point_in_masks(u, v, prepared, radii);
         if cls != UNCLASSIFIED {
             frame.vision_class[i] = cls;
             frame.instance_id[i] = inst;
@@ -1285,7 +1575,6 @@ fn boxed_mask_fusion_no_cluster(frame: &mut FusionFrame, prepared: &[PreparedBox
     }
 
     // Edge tolerance: check 8 surrounding points for unclassified pixels
-    let point_radius = 0.02f32;
     for i in 0..n {
         if frame.vision_class[i] != UNCLASSIFIED {
             continue;
@@ -1293,12 +1582,12 @@ fn boxed_mask_fusion_no_cluster(frame: &mut FusionFrame, prepared: &[PreparedBox
         let u = frame.proj_u[i];
         let v = frame.proj_v[i];
         for &(sin_a, cos_a) in &EDGE_OFFSETS {
-            let nu = u + point_radius * sin_a;
-            let nv = v + point_radius * cos_a;
+            let nu = u + MASK_EDGE_TOLERANCE * sin_a;
+            let nv = v + MASK_EDGE_TOLERANCE * cos_a;
             if !check_in_bounds(&nu, &nv) {
                 continue;
             }
-            let (cls, inst, trk) = lookup_point_in_masks(nu, nv, prepared);
+            let (cls, inst, trk) = lookup_point_in_masks(nu, nv, prepared, radii);
             if cls != UNCLASSIFIED {
                 frame.vision_class[i] = cls;
                 frame.instance_id[i] = inst;
@@ -1313,8 +1602,9 @@ fn boxed_mask_fusion_no_cluster(frame: &mut FusionFrame, prepared: &[PreparedBox
 
 fn boxed_mask_fusion_clustered(
     frame: &mut FusionFrame,
-    prepared: &[PreparedBoxMask],
+    prepared: &[Arc<PreparedBoxMask>],
     clusters: &HashMap<u32, Vec<usize>>,
+    radii: &RadiusTable,
 ) {
     for point_indices in clusters.values() {
         // Majority vote on instance_id among projected pixels in this cluster
@@ -1325,7 +1615,7 @@ fn boxed_mask_fusion_clustered(
             if !check_in_bounds(&u, &v) {
                 continue;
             }
-            let (cls, inst, trk) = lookup_point_in_masks(u, v, prepared);
+            let (cls, inst, trk) = lookup_point_in_masks(u, v, prepared, radii);
             if cls != UNCLASSIFIED {
                 let entry = votes.entry(inst).or_insert((cls, trk, 0));
                 entry.2 += 1;
@@ -1439,6 +1729,7 @@ fn get_3d_bbox(
     frame: &FusionFrame,
     cluster_ids: &HashMap<u32, Vec<usize>>,
 ) -> (ZBytes, Encoding) {
+    let (classes, instances) = frame.object_labels();
     let mut bbox_owned: Vec<(f32, f32, f32, f32, f32, String, String)> = Vec::new();
     for inds in cluster_ids.values() {
         if inds.is_empty() {
@@ -1446,7 +1737,7 @@ fn get_3d_bbox(
         }
 
         // assumes that all points with the same class ID has the same class
-        let class = frame.vision_class[inds[0]];
+        let class = classes[inds[0]];
         if class == UNCLASSIFIED {
             continue;
         }
@@ -1464,7 +1755,7 @@ fn get_3d_bbox(
         );
 
         for ind in inds.iter() {
-            debug_assert_eq!(class, frame.vision_class[*ind]);
+            debug_assert_eq!(class, classes[*ind]);
             x_max = x_max.max(frame.x[*ind]);
             x_min = x_min.min(frame.x[*ind]);
 
@@ -1477,7 +1768,7 @@ fn get_3d_bbox(
 
         // Add a 3D box using the max and min x,y,z values
         // TODO: Add 3D tracking to improve smoothness
-        let inst = frame.instance_id[inds[0]];
+        let inst = instances[inds[0]];
         bbox_owned.push((
             -(y_max + y_min) / 2.0, // optical frame: positive X is right
             -(z_max + z_min) / 2.0, // optical frame: positive Y is down
@@ -1736,15 +2027,16 @@ fn get_cluster_ids(frame: &FusionFrame) -> HashMap<u32, Vec<usize>> {
 fn centroids_get_class(cluster_ids: &HashMap<u32, Vec<usize>>, frame: &FusionFrame) -> FusionFrame {
     let capacity = cluster_ids.len();
     let mut centroid = FusionFrame::new(capacity);
+    let (classes, instances) = frame.object_labels();
 
     for id in cluster_ids {
         // sanity check, should not have cluster_ids with no points
         if id.1.is_empty() {
             continue;
         }
-        let vision_class = frame.vision_class[id.1[0]];
+        let vision_class = classes[id.1[0]];
         let fusion_class = frame.fusion_class[id.1[0]];
-        let instance_id = frame.instance_id[id.1[0]];
+        let instance_id = instances[id.1[0]];
         let mut xyzv = id.1.iter().fold([0.0, 0.0, 0.0, 0.0], |mut xyzv, ind| {
             xyzv[0] += frame.x[*ind];
             xyzv[1] += frame.y[*ind];
@@ -1885,6 +2177,7 @@ fn get_occupied_cluster(
 
 fn update_bins(frame: &FusionFrame, bins: &mut [Vec<Bin>], args: &Args) {
     let n = frame.len;
+    let (classes, _) = frame.object_labels();
 
     // Batch-compute range and angle using SIMD-accelerated functions
     let mut ranges = vec![0.0f32; n];
@@ -1902,7 +2195,7 @@ fn update_bins(frame: &FusionFrame, bins: &mut [Vec<Bin>], args: &Args) {
 
         let i = ((angle - args.angle_bin_limit[0]) / args.angle_bin_width).floor() as usize;
         let j = ((range - args.range_bin_limit[0]) / args.range_bin_width).floor() as usize;
-        let vision_class = frame.vision_class[ind];
+        let vision_class = classes[ind];
         if vision_class != UNCLASSIFIED {
             bins[i][j].vision_classes.push(vision_class);
         }
@@ -2469,7 +2762,8 @@ mod tests {
                 ))),
                 tf_static: Arc::new(Mutex::new(HashMap::new())),
                 grid: Arc::new(SyncedTopic::new("fusion/grid", 4)),
-                model_info: Arc::new(Mutex::new(None)),
+                model_info: SharedLabels::default(),
+                floor: SharedFloor::default(),
             },
             zenoh: ZenohCtx {
                 ts_id: stamp::timestamp_id(&session),
@@ -2789,7 +3083,7 @@ mod tests {
         let boxes = vec![make_box(0.5, 0.5, 0.4, 0.4, "3", "track-abc")];
         let proj = vec![[0.5, 0.5], [0.1, 0.1]];
         let mut frame = make_frame_with_proj(&[(1.0, 0.0, 0.0), (2.0, 0.0, 0.0)], None, &proj);
-        box_fusion_no_cluster(&mut frame, &boxes, None);
+        box_fusion_no_cluster(&mut frame, &boxes, None, &RadiusTable::NONE);
 
         assert_eq!(
             frame.vision_class[0], 3,
@@ -2819,7 +3113,7 @@ mod tests {
         let boxes = vec![make_box(0.5, 0.5, 0.4, 0.4, "2", "")];
         let proj = vec![[0.5, 0.5]];
         let mut frame = make_frame_with_proj(&[(1.0, 0.0, 0.0)], None, &proj);
-        box_fusion_no_cluster(&mut frame, &boxes, None);
+        box_fusion_no_cluster(&mut frame, &boxes, None, &RadiusTable::NONE);
 
         assert_eq!(frame.vision_class[0], 2);
         assert_eq!(frame.instance_id[0], 1, "serial instance_id should be 1");
@@ -2842,7 +3136,7 @@ mod tests {
         clusters.insert(10, vec![0, 1]);
         clusters.insert(20, vec![2]);
 
-        box_fusion_clustered(&mut frame, &boxes, &clusters, None);
+        box_fusion_clustered(&mut frame, &boxes, &clusters, None, &RadiusTable::NONE);
 
         assert_eq!(
             frame.vision_class[0], 5,
@@ -2880,7 +3174,7 @@ mod tests {
         let boxes: Vec<DetectBoxView> = vec![];
         let proj = vec![[0.5, 0.5], [0.3, 0.7]];
         let mut frame = make_frame_with_proj(&[(1.0, 0.0, 0.0), (2.0, 0.0, 0.0)], None, &proj);
-        box_fusion_no_cluster(&mut frame, &boxes, None);
+        box_fusion_no_cluster(&mut frame, &boxes, None, &RadiusTable::NONE);
 
         assert!(
             frame.vision_class.iter().all(|&c| c == UNCLASSIFIED),
@@ -2966,7 +3260,7 @@ mod tests {
         let mut clusters: HashMap<u32, Vec<usize>> = HashMap::new();
         clusters.insert(10, vec![0, 1, 2]);
 
-        box_fusion_clustered(&mut frame, &boxes, &clusters, None);
+        box_fusion_clustered(&mut frame, &boxes, &clusters, None, &RadiusTable::NONE);
 
         assert_eq!(frame.vision_class[0], 7, "cluster should get Box A's class");
         assert_eq!(frame.vision_class[1], 7);
@@ -3034,7 +3328,15 @@ mod tests {
         let mut frame = make_frame_with_proj(&[(1.0, 0.0, 0.0)], None, &proj);
         let ids = HashMap::new();
 
-        get_vision_class_and_instance(&mut frame, Some(&model), &ids, None, -1);
+        get_vision_class_and_instance(
+            &mut frame,
+            Some(&model),
+            &ids,
+            None,
+            -1,
+            &RadiusTable::NONE,
+            false,
+        );
         assert_eq!(frame.vision_class[0], 2);
         assert_ne!(frame.instance_id[0], 0);
         assert_ne!(
@@ -3054,7 +3356,15 @@ mod tests {
         let mut frame = make_frame_with_proj(&[(1.0, 0.0, 0.0)], None, &proj);
         let ids = HashMap::new();
 
-        get_vision_class_and_instance(&mut frame, Some(&model), &ids, None, -1);
+        get_vision_class_and_instance(
+            &mut frame,
+            Some(&model),
+            &ids,
+            None,
+            -1,
+            &RadiusTable::NONE,
+            false,
+        );
         assert_eq!(frame.vision_class[0], 3);
         assert_eq!(
             frame.instance_id[0], 0,
@@ -3079,7 +3389,15 @@ mod tests {
         let mut frame = make_frame_with_proj(&[(1.0, 0.0, 0.0), (5.0, 0.0, 0.0)], None, &proj);
         let ids = HashMap::new();
 
-        get_vision_class_and_instance(&mut frame, Some(&model), &ids, Some(&labels), -1);
+        get_vision_class_and_instance(
+            &mut frame,
+            Some(&model),
+            &ids,
+            Some(&labels),
+            -1,
+            &RadiusTable::NONE,
+            false,
+        );
         assert_eq!(
             frame.vision_class[0], 1,
             "point inside instance mask should get class 1 (person)"
@@ -3121,7 +3439,8 @@ mod tests {
             &proj,
         );
 
-        boxed_mask_fusion(&mut frame, &masks, &boxes, None, &ids);
+        let prepared = prepare_box_masks(&masks, &boxes, None);
+        boxed_mask_fusion(&mut frame, &prepared, &ids, &RadiusTable::NONE);
         assert_eq!(frame.vision_class[0], 1, "point in box 1 should be class 1");
         assert_eq!(
             frame.instance_id[0], 1,
@@ -3147,7 +3466,7 @@ mod tests {
         let boxes = vec![make_box(0.5, 0.5, 0.2, 0.2, "person", "track-p")];
         let proj = vec![[0.5, 0.5], [0.05, 0.05]];
         let mut frame = make_frame_with_proj(&[(1.0, 0.0, 0.0), (2.0, 0.0, 0.0)], None, &proj);
-        box_fusion_no_cluster(&mut frame, &boxes, Some(&labels));
+        box_fusion_no_cluster(&mut frame, &boxes, Some(&labels), &RadiusTable::NONE);
 
         assert_eq!(
             frame.vision_class[0], 0,
@@ -3182,7 +3501,15 @@ mod tests {
         let mut frame = make_frame_with_proj(&[(1.0, 0.0, 0.0), (2.0, 0.0, 0.0)], None, &proj);
         let ids = HashMap::new();
 
-        get_vision_class_and_instance(&mut frame, Some(&model), &ids, Some(&labels), -1);
+        get_vision_class_and_instance(
+            &mut frame,
+            Some(&model),
+            &ids,
+            Some(&labels),
+            -1,
+            &RadiusTable::NONE,
+            false,
+        );
         assert_eq!(
             frame.vision_class[0], 0,
             "argmaxed mask pixel class 0 should be assigned directly"
@@ -3206,12 +3533,449 @@ mod tests {
         let mut clusters: HashMap<u32, Vec<usize>> = HashMap::new();
         clusters.insert(5, vec![0, 1]);
 
-        boxed_mask_fusion(&mut frame, &masks, &boxes, None, &clusters);
+        let prepared = prepare_box_masks(&masks, &boxes, None);
+        boxed_mask_fusion(&mut frame, &prepared, &clusters, &RadiusTable::NONE);
         assert_eq!(frame.vision_class[0], 1);
         assert_eq!(frame.vision_class[1], 1);
         assert_eq!(frame.instance_id[0], 1);
         assert_eq!(frame.instance_id[1], 1);
         assert_ne!(frame.track_id[0], 0);
         assert_ne!(frame.track_id[1], 0);
+    }
+
+    const PERSON_AND_CHAIR: [&str; 2] = ["person", "chair"];
+
+    /// A radius of 0.5 m for class 0.
+    fn person_radius() -> RadiusTable {
+        let labels = PERSON_AND_CHAIR.map(str::to_string);
+        ClassRadii::new(vec![("person".into(), 0.5)])
+            .update(Some(&labels))
+            .clone()
+    }
+
+    /// Twelve points of a person at 2 m, each 0.05 m above the last, then six
+    /// of a chair at 2.8 m. All project inside the image, the chair's around
+    /// the middle of the person's.
+    fn person_before_chair(cluster_ids: Option<&[u32]>) -> FusionFrame {
+        let person = (0..12).map(|k| (2.0, 0.0, k as f32 * 0.05));
+        let chair = (0..6).map(|k| (2.8, k as f32 * 0.05, 0.3));
+        let points: Vec<_> = person.chain(chair).collect();
+        let proj: Vec<[f32; 2]> = (0..12)
+            .map(|k| [0.5, 0.35 + k as f32 * 0.02])
+            .chain((0..6).map(|k| [0.48 + k as f32 * 0.01, 0.46]))
+            .collect();
+        make_frame_with_proj(&points, cluster_ids, &proj)
+    }
+
+    fn paint_people(frame: &mut FusionFrame, instances: &[Instance]) {
+        let identity = nalgebra::Isometry3::identity();
+        RadiusPainter::default().paint(frame, instances, &identity, None);
+    }
+
+    #[test]
+    fn chair_keeps_its_label_behind_the_box_of_a_person() {
+        let boxes = [
+            make_box(0.5, 0.46, 0.3, 0.3, "person", "p"),
+            make_box(0.5, 0.40, 0.3, 0.3, "chair", "c"),
+        ];
+        let full = [255u8; 4];
+        let mask = || mask_view(2, 2, 1, "", &full, true);
+        let labels = PERSON_AND_CHAIR.map(str::to_string);
+        let noise = [0; 18];
+        let one_cluster = [5; 18];
+        for masks in [vec![], vec![mask(), mask()]] {
+            for cluster_ids in [None, Some(&noise[..]), Some(&one_cluster[..])] {
+                let model = make_model(&boxes, &masks);
+                let mut frame = person_before_chair(cluster_ids);
+                let ids = get_cluster_ids(&frame);
+                let instances = get_vision_class_and_instance(
+                    &mut frame,
+                    Some(&model),
+                    &ids,
+                    Some(&labels),
+                    -1,
+                    &person_radius(),
+                    false,
+                );
+                assert_eq!(instances.len(), 1);
+                assert!(!frame.vision_class.contains(&0));
+                let first_pass = frame.vision_class.clone();
+                paint_people(&mut frame, &instances);
+                assert_eq!(frame.vision_class[..12], [0; 12]);
+                assert_eq!(frame.instance_id[..12], [1; 12]);
+                assert_eq!(frame.track_id[..12], [hash_track_id("p"); 12]);
+                assert_eq!(frame.vision_class[12..], first_pass[12..]);
+                if cluster_ids != Some(&noise[..]) && masks.is_empty() {
+                    assert_eq!(frame.vision_class[12..], [1; 6]);
+                    assert_eq!(frame.instance_id[12..], [2; 6]);
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn labels_are_unchanged_without_a_detection_of_a_class_with_a_radius() {
+        let labels = PERSON_AND_CHAIR.map(str::to_string);
+        let full = [255u8; 4];
+        let semantic = [0u8, 1, 1, 0];
+        let chairs = [
+            make_box(0.5, 0.46, 0.3, 0.3, "chair", "a"),
+            make_box(0.5, 0.40, 0.3, 0.3, "1", "b"),
+        ];
+        let models = [
+            make_model(&chairs, &[]),
+            make_model(&chairs, &[mask_view(2, 2, 1, "", &full, true)]),
+            make_model(&[], &[mask_view(2, 2, 1, "", &semantic, false)]),
+            make_model(&[], &[]),
+        ];
+        let clusters = [vec![1; 12], vec![2; 6]].concat();
+        for model in &models {
+            for cluster_ids in [None, Some(&clusters[..])] {
+                let paint = |radii: &RadiusTable| {
+                    let mut frame = person_before_chair(cluster_ids);
+                    let ids = get_cluster_ids(&frame);
+                    let instances = get_vision_class_and_instance(
+                        &mut frame,
+                        Some(model),
+                        &ids,
+                        Some(&labels),
+                        -1,
+                        radii,
+                        true,
+                    );
+                    assert!(instances.is_empty());
+                    (frame.vision_class, frame.instance_id, frame.track_id)
+                };
+                assert_eq!(paint(&person_radius()), paint(&RadiusTable::NONE));
+            }
+        }
+    }
+
+    #[test]
+    fn class_index_mask_gives_people_a_radius_and_paints_the_rest() {
+        // Two channels: the upper half is class 0 and the lower half class 1.
+        let mask_bytes = [9, 1, 9, 1, 1, 9, 1, 9];
+        let mask = mask_view(2, 2, 2, "", &mask_bytes, true);
+        let model = make_model(&[make_box(0.5, 0.5, 1.0, 1.0, "chair", "t")], &[mask]);
+        let labels = PERSON_AND_CHAIR.map(str::to_string);
+        let mut frame = make_frame_with_proj(
+            &[(2.0, 0.0, 0.3), (2.0, 0.0, 0.1)],
+            None,
+            &[[0.5, 0.2], [0.5, 0.8]],
+        );
+        let instances = get_vision_class_and_instance(
+            &mut frame,
+            Some(&model),
+            &HashMap::new(),
+            Some(&labels),
+            -1,
+            &person_radius(),
+            false,
+        );
+        assert_eq!(frame.vision_class, [UNCLASSIFIED, 1]);
+        paint_people(&mut frame, &instances);
+        assert_eq!(frame.vision_class, [0, 1]);
+    }
+
+    /// Boxes and occupied points of a cloud, sorted.
+    fn object_outputs(frame: &FusionFrame, args: &Args) -> (Vec<String>, Vec<Vec<u8>>, Vec<u8>) {
+        let ids = get_cluster_ids(frame);
+        let header = cloud_header(1);
+        let (boxes, _) = get_3d_bbox(&header, frame, &ids);
+        let detect = Detect::from_cdr(boxes.to_bytes().to_vec()).unwrap();
+        let mut boxes: Vec<String> = detect.boxes().iter().map(|b| format!("{b:?}")).collect();
+        boxes.sort();
+        let sorted_points = |cloud: ZBytes| {
+            let pcd = PointCloud2::from_cdr(cloud.to_bytes().to_vec()).unwrap();
+            let step = pcd.point_step() as usize;
+            let mut points: Vec<_> = pcd.data().chunks_exact(step).map(<[u8]>::to_vec).collect();
+            points.sort();
+            points
+        };
+        let (cells, _) = get_occupied_cluster(&header, frame, &ids, &mut centroid_tracker(0.5));
+        let mut bins = Vec::new();
+        setup_bins(&mut bins, args);
+        let (binned, _) = get_occupied_no_cluster(&header, frame, &mut bins, 0, args);
+        (boxes, sorted_points(cells), sorted_points(binned).concat())
+    }
+
+    #[test]
+    fn boxes_and_occupancy_are_unchanged_by_a_radius() {
+        let args = Args::try_parse_from(["edgefirst-fusion", "--bin-delay", "0"]).unwrap();
+        let labels = PERSON_AND_CHAIR.map(str::to_string);
+        let boxes = [
+            make_box(0.5, 0.46, 0.3, 0.3, "person", "p"),
+            make_box(0.5, 0.46, 0.06, 0.02, "chair", "c"),
+        ];
+        let full = [255u8; 4];
+        let mask = || mask_view(2, 2, 1, "", &full, true);
+        // The person's cluster also holds half of the chair.
+        let clusters = [vec![1; 15], vec![2; 3]].concat();
+        for masks in [vec![], vec![mask(), mask()]] {
+            let model = make_model(&boxes, &masks);
+            let paint = |radii: &RadiusTable| {
+                let mut frame = person_before_chair(Some(&clusters));
+                let ids = get_cluster_ids(&frame);
+                let instances = get_vision_class_and_instance(
+                    &mut frame,
+                    Some(&model),
+                    &ids,
+                    Some(&labels),
+                    -1,
+                    radii,
+                    true,
+                );
+                paint_people(&mut frame, &instances);
+                frame
+            };
+            let (with, without) = (paint(&person_radius()), paint(&RadiusTable::NONE));
+            assert_ne!(with.vision_class, without.vision_class);
+            let outputs = object_outputs(&without, &args);
+            assert!(!outputs.0.is_empty() && !outputs.1.is_empty() && !outputs.2.is_empty());
+            assert_eq!(object_outputs(&with, &args), outputs);
+        }
+    }
+
+    #[test]
+    fn floor_state_is_reported_when_it_changes() {
+        let args = Args::try_parse_from(["edgefirst-fusion"]).unwrap();
+        let mut limiter = RadiusLimiter::new(&args);
+        let states = [false, false, true, true, false, false];
+        let reported = states.map(|known| limiter.note_floor(known));
+        assert_eq!(reported, [true, false, true, false, true, false]);
+    }
+
+    fn footprint_msg(parent: &str, child: &str, stamp: Time, height: f64) -> Vec<u8> {
+        TransformStamped::builder()
+            .stamp(stamp)
+            .frame_id(parent)
+            .child_frame_id(child)
+            .transform(Transform {
+                translation: Vector3 {
+                    x: 0.0,
+                    y: 0.0,
+                    z: -height,
+                },
+                rotation: Quaternion {
+                    x: 0.0,
+                    y: 0.0,
+                    z: 0.0,
+                    w: 1.0,
+                },
+            })
+            .build()
+            .unwrap()
+            .into_cdr()
+    }
+
+    /// A cloud of a column of 13 points standing on a floor 0.5 m below the
+    /// sensor, after giving `rig` a person's box that covers the upper 12.
+    async fn detected_column(rig: &ScanRig, frame_id: &str) -> Vec<u8> {
+        let mut points = Vec::new();
+        for k in 0..13 {
+            for v in [2.0f32, 0.0, -0.35 + k as f32 * 0.05] {
+                points.extend_from_slice(&v.to_le_bytes());
+            }
+            points.push(k as u8);
+        }
+        let field = |name, offset, datatype| PointFieldView {
+            name,
+            offset,
+            datatype,
+            count: 1,
+        };
+        let cloud = PointCloud2::builder()
+            .stamp(stamp::ns_to_time(SCAN_BASE_NS))
+            .frame_id(frame_id)
+            .height(1)
+            .width(13)
+            .fields(&[
+                field("x", 0, point_field::FLOAT32),
+                field("y", 4, point_field::FLOAT32),
+                field("z", 8, point_field::FLOAT32),
+                field("reflect", 12, point_field::UINT8),
+            ])
+            .is_bigendian(false)
+            .point_step(13)
+            .row_step(points.len() as u32)
+            .data(&points)
+            .is_dense(true)
+            .build()
+            .unwrap()
+            .into_cdr();
+
+        let sensor = (BASE_LINK_FRAME_ID.into(), "lidar".into());
+        rig.data.tf_static.lock().await.insert(sensor, IDENTITY);
+        // The camera looks along +z, so its frame turns +z to the sensor's +x.
+        rig.data.tf_static.lock().await.insert(
+            (BASE_LINK_FRAME_ID.into(), "camera".into()),
+            build_tf_msg(Time { sec: 0, nanosec: 0 })
+                .unwrap()
+                .transform(),
+        );
+        let bottom = 0.5 + 0.325 / 2.0 * 500.0 / 480.0;
+        let person = make_box(0.5, bottom / 2.0, 0.2, bottom, "person", "p");
+        let model_stamp = stamp::ns_to_time(SCAN_BASE_NS);
+        let model = Model::builder()
+            .stamp(model_stamp)
+            .boxes(&[person])
+            .masks(&[])
+            .build()
+            .unwrap();
+        rig.data.model_output.push(model_stamp, model);
+        *rig.data.model_info.lock().unwrap() = Some(PERSON_AND_CHAIR.map(str::to_string).into());
+        cloud
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn model_labels_received_while_they_are_read_are_kept() {
+        let session = local_session().await;
+        let labels = SharedLabels::default();
+        let _sub = session
+            .declare_subscriber("test/labels/info")
+            .callback_mut(model_labels_callback(labels.clone()))
+            .await
+            .unwrap();
+        let info = ModelInfo::builder()
+            .labels(&PERSON_AND_CHAIR)
+            .build()
+            .unwrap()
+            .into_cdr();
+
+        let reader = labels.lock().unwrap();
+        let sender = std::thread::spawn(move || {
+            session.put("test/labels/info", info).wait().unwrap();
+            session
+        });
+        std::thread::sleep(Duration::from_millis(100));
+        drop(reader);
+        let _session = sender.join().unwrap();
+
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while labels.lock().unwrap().is_none() && Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        let labels = labels.lock().unwrap().clone().unwrap();
+        assert_eq!(*labels, PERSON_AND_CHAIR);
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn lidar_labels_use_the_floor_on_tf_while_it_is_recent() {
+        let mut rig = scan_rig("floor").await;
+        rig.args.lidar_pcd_topic = "lidar".into();
+        rig.args.class_radius = "Person=0.5".into();
+        assert!(rig.args.class_radius_enabled());
+        let _floor_sub = rig
+            .session
+            .declare_subscriber("test/floor/tf")
+            .callback_mut(floor_callback(rig.data.floor.clone()))
+            .await
+            .unwrap();
+        let mut state = FusionState::new(&rig.args);
+
+        let cloud = detected_column(&rig, "lidar").await;
+        rig.zenoh.grid_publ = Some(
+            rig.session
+                .declare_publisher("test/floor/grid")
+                .await
+                .unwrap(),
+        );
+
+        let old = Time { sec: 1, nanosec: 0 };
+        let put = |parent, child, height| {
+            rig.session
+                .put("test/floor/tf", footprint_msg(parent, child, old, height))
+        };
+        put("odom", BASE_LINK_FRAME_ID, 0.5).await.unwrap();
+        put(BASE_LINK_FRAME_ID, "other", 0.5).await.unwrap();
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        assert!(rig.data.floor.lock().unwrap().is_none());
+
+        let mut labelled = Vec::new();
+        for turn in 0..3 {
+            match turn {
+                1 => {
+                    put(BASE_LINK_FRAME_ID, BASE_FOOTPRINT_FRAME_ID, 0.5)
+                        .await
+                        .unwrap();
+                    let deadline = Instant::now() + Duration::from_secs(10);
+                    while rig.data.floor.lock().unwrap().is_none() {
+                        assert!(Instant::now() < deadline, "no floor at the deadline");
+                        tokio::time::sleep(Duration::from_millis(5)).await;
+                    }
+                }
+                2 => {
+                    let mut floor = rig.data.floor.lock().unwrap();
+                    let received = Instant::now() - Duration::from_millis(2100);
+                    let msg = footprint_msg(BASE_LINK_FRAME_ID, BASE_FOOTPRINT_FRAME_ID, old, 0.5);
+                    let pose = TransformStamped::from_cdr(msg).unwrap().transform();
+                    *floor = Floor::new(&pose, received);
+                }
+                _ => {}
+            }
+            rig.input.put(cloud.clone()).await.unwrap();
+            rig.turn(&mut state).await;
+            let sample = rig.output.recv_async().await.unwrap();
+            let out = PointCloud2::from_cdr(sample.payload().to_bytes().to_vec()).unwrap();
+            let source = PointCloud2::from_cdr(cloud.clone()).unwrap();
+            assert_eq!(xyz_reflect(&out), xyz_reflect(&source));
+            let people = out.data().as_chunks::<21>().0;
+            let people = people.iter().filter(|p| p[12] == 0).count();
+            labelled.push(people);
+        }
+        assert_eq!(labelled, [12, 13, 12]);
+        assert_eq!(state.stats.radius_ns.len(), 3);
+        assert_eq!(state.limiter.floor_known, Some(false));
+        assert!(state.limiter.label_buffers.0.capacity() >= 13);
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn the_floor_is_used_only_when_the_pose_of_the_sensor_is_known() {
+        for (frame_id, labelled) in [("lidar", 13), ("unknown", 12), (BASE_LINK_FRAME_ID, 13)] {
+            let mut rig = scan_rig("pose").await;
+            rig.args.lidar_pcd_topic = "lidar".into();
+            rig.args.class_radius = "person=0.5".into();
+            let mut state = FusionState::new(&rig.args);
+            let cloud = detected_column(&rig, frame_id).await;
+            let time = Time { sec: 1, nanosec: 0 };
+            let msg = footprint_msg(BASE_LINK_FRAME_ID, BASE_FOOTPRINT_FRAME_ID, time, 0.5);
+            let pose = TransformStamped::from_cdr(msg).unwrap().transform();
+            *rig.data.floor.lock().unwrap() = Floor::new(&pose, Instant::now());
+
+            rig.input.put(cloud).await.unwrap();
+            rig.turn(&mut state).await;
+            let sample = rig.output.recv_async().await.unwrap();
+            let out = PointCloud2::from_cdr(sample.payload().to_bytes().to_vec()).unwrap();
+            let people = out.data().as_chunks::<21>().0;
+            let people = people.iter().filter(|p| p[12] == 0).count();
+            assert_eq!(people, labelled, "{frame_id}");
+        }
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn radar_points_are_labelled_without_a_radius() {
+        for (source, step, labelled) in [(PCDSource::Lidar, 21, 13), (PCDSource::Radar, 20, 12)] {
+            let mut rig = scan_rig("source").await;
+            rig.zenoh.source = source;
+            rig.args.lidar_pcd_topic = "lidar".into();
+            rig.args.class_radius = "person=0.5".into();
+            let mut state = FusionState::new(&rig.args);
+            let cloud = detected_column(&rig, "lidar").await;
+            let time = Time { sec: 1, nanosec: 0 };
+            let msg = footprint_msg(BASE_LINK_FRAME_ID, BASE_FOOTPRINT_FRAME_ID, time, 0.5);
+            let pose = TransformStamped::from_cdr(msg).unwrap().transform();
+            *rig.data.floor.lock().unwrap() = Floor::new(&pose, Instant::now());
+
+            rig.input.put(cloud).await.unwrap();
+            rig.turn(&mut state).await;
+            let sample = rig.output.recv_async().await.unwrap();
+            let out = PointCloud2::from_cdr(sample.payload().to_bytes().to_vec()).unwrap();
+            assert_eq!(out.point_step(), step);
+            let points = out.data().chunks_exact(step as usize);
+            let people = points.filter(|p| p[12] == 0).count();
+            assert_eq!(people, labelled, "{source:?}");
+            let is_lidar = source == PCDSource::Lidar;
+            assert_eq!(state.stats.radius_ns.len(), is_lidar as usize);
+        }
     }
 }

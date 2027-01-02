@@ -12,6 +12,72 @@ fn parse_optional_path(s: &str) -> Result<PathBuf, std::convert::Infallible> {
     Ok(PathBuf::from(s))
 }
 
+/// `CLASS_RADIUS` when it is empty or not set.
+const DEFAULT_CLASS_RADIUS: &str = "person=0.5";
+
+/// Smallest and largest radius accepted by [`parse_class_radius`], in metres.
+const CLASS_RADIUS_RANGE: (f64, f64) = (0.1, 3.0);
+
+/// Parse a comma-separated list of `label=metres` into labels, trimmed and in
+/// their original letter case, with their radius in metres.
+///
+/// Empty text means `person=0.5`. `none`, in any letter case, gives an empty
+/// list. Metres are digits with an optional decimal part, from 0.1 to 3.0.
+/// Spaces and tabs around the text, an entry, a label and a number are
+/// ignored. An entry is split at its first `=`.
+///
+/// # Errors
+///
+/// Returns a message quoting the first entry that has no `=`, has an empty
+/// label, has a malformed or out-of-range number, or repeats an earlier label
+/// ignoring letter case.
+pub fn parse_class_radius(text: &str) -> Result<Vec<(String, f32)>, String> {
+    fn trim(s: &str) -> &str {
+        s.trim_matches([' ', '\t'])
+    }
+    let text = match trim(text) {
+        "" => DEFAULT_CLASS_RADIUS,
+        t if t.eq_ignore_ascii_case("none") => return Ok(Vec::new()),
+        t => t,
+    };
+    let mut radii: Vec<(String, f32)> = Vec::new();
+    for entry in text.split(',').map(trim) {
+        let fail = |reason: &str| Err(format!("CLASS_RADIUS entry {entry:?} {reason}"));
+        let Some((label, metres)) = entry.split_once('=') else {
+            return fail("is not label=metres");
+        };
+        let (label, metres) = (trim(label), trim(metres));
+        if label.is_empty() {
+            return fail("has no label");
+        }
+        let Some(value) = parse_plain_decimal(metres) else {
+            return fail("does not have a plain decimal number of metres");
+        };
+        let (min, max) = CLASS_RADIUS_RANGE;
+        if !(min..=max).contains(&value) {
+            return fail(&format!("is outside {min:.1} to {max:.1} m"));
+        }
+        if radii
+            .iter()
+            .any(|(l, _)| l.to_lowercase() == label.to_lowercase())
+        {
+            return fail("repeats a label");
+        }
+        radii.push((label.to_owned(), value as f32));
+    }
+    Ok(radii)
+}
+
+/// Parse ASCII digits with an optional `.` and more digits.
+fn parse_plain_decimal(text: &str) -> Option<f64> {
+    let digits = |s: &str| !s.is_empty() && s.bytes().all(|b| b.is_ascii_digit());
+    let plain = match text.split_once('.') {
+        Some((whole, fraction)) => digits(whole) && digits(fraction),
+        None => digits(text),
+    };
+    plain.then(|| text.parse().ok()).flatten()
+}
+
 /// Environment variables where an empty value is meaningful and must be
 /// preserved: each has a non-empty default but `""` is the documented
 /// "leave empty to disable" sentinel, so scrubbing it would silently
@@ -273,6 +339,13 @@ pub struct Args {
     #[arg(long, env, default_value = "-1", allow_hyphen_values = true)]
     pub background_index: i16,
 
+    /// Radius in metres around each detected object within which LiDAR points
+    /// take its class, per class: comma-separated `label=metres`, 0.1 to 3.0.
+    /// Labels are those of the model, in any letter case. Classes not listed
+    /// have no radius. `none` turns it off; empty uses the default.
+    #[arg(long, env, default_value = DEFAULT_CLASS_RADIUS)]
+    pub class_radius: String,
+
     /// Enable Tracy profiler broadcast
     #[arg(long, env)]
     pub tracy: bool,
@@ -312,6 +385,17 @@ impl Args {
 
     pub fn max_grid_delta_ns(&self) -> u64 {
         seconds_to_ns(self.max_grid_delta)
+    }
+
+    /// Labels with a radius, in metres. Empty when `CLASS_RADIUS` is `none` or
+    /// was rejected by [`Args::validate_pipeline`].
+    pub fn class_radii(&self) -> Vec<(String, f32)> {
+        parse_class_radius(&self.class_radius).unwrap_or_default()
+    }
+
+    /// True when LiDAR points are fused and at least one class has a radius.
+    pub fn class_radius_enabled(&self) -> bool {
+        !self.lidar_pcd_topic.is_empty() && !self.class_radii().is_empty()
     }
 
     /// Returns true when a fusion model is configured (early/mid fusion mode).
@@ -406,6 +490,7 @@ impl Args {
         if self.model_buffer_size == 0 || self.camera_buffer_size == 0 {
             return Err("MODEL_BUFFER_SIZE and CAMERA_BUFFER_SIZE must be >= 1".into());
         }
+        parse_class_radius(&self.class_radius)?;
         if self.has_fusion_model() || self.has_pcd_input() {
             return Ok(());
         }
@@ -547,6 +632,7 @@ mod tests {
         "RADAR_TIME_OFFSET",
         "LIDAR_TIME_OFFSET",
         "STATS_INTERVAL",
+        "CLASS_RADIUS",
     ];
 
     #[test]
@@ -757,6 +843,101 @@ mod tests {
         ]);
         assert!(args.validate_pipeline().is_ok());
         assert_eq!(args.max_grid_delta_ns(), 0);
+    }
+
+    fn radii(text: &str) -> Vec<(String, f32)> {
+        parse_class_radius(text).unwrap_or_else(|e| panic!("{text:?}: {e}"))
+    }
+
+    fn pairs(expected: &[(&str, f32)]) -> Vec<(String, f32)> {
+        expected.iter().map(|(l, r)| ((*l).into(), *r)).collect()
+    }
+
+    #[test]
+    fn class_radius_accepts_label_and_metres_pairs() {
+        let cases: [(&str, &[(&str, f32)]); 17] = [
+            ("person=0.5", &[("person", 0.5)]),
+            (
+                "Person = 0.4 , chair=0.6",
+                &[("Person", 0.4), ("chair", 0.6)],
+            ),
+            ("", &[("person", 0.5)]),
+            ("  ", &[("person", 0.5)]),
+            ("none", &[]),
+            (" NONE ", &[]),
+            ("chair=0.6", &[("chair", 0.6)]),
+            ("traffic light=1.0", &[("traffic light", 1.0)]),
+            ("person=0.1", &[("person", 0.1)]),
+            ("person=3.0", &[("person", 3.0)]),
+            ("person=1", &[("person", 1.0)]),
+            ("person=2.25", &[("person", 2.25)]),
+            (
+                "\t person\t=\t0.5 ,\tchair = 1\t",
+                &[("person", 0.5), ("chair", 1.0)],
+            ),
+            (" \t", &[("person", 0.5)]),
+            ("\u{a0}person=0.5", &[("\u{a0}person", 0.5)]),
+            ("person=0.09999999999999999999", &[("person", 0.1)]),
+            ("person=3.00000000000000000001", &[("person", 3.0)]),
+        ];
+        for (text, expected) in cases {
+            assert_eq!(radii(text), pairs(expected), "{text:?}");
+        }
+    }
+
+    #[test]
+    fn malformed_class_radius_stops_startup_naming_the_entry() {
+        let cases = [
+            ("person=0.05", "person=0.05"),
+            ("person=0.0999999999", "person=0.0999999999"),
+            ("person=3.1", "person=3.1"),
+            ("person=3.0000000001", "person=3.0000000001"),
+            ("person=0.5,PERSON=0.4", "PERSON=0.4"),
+            ("person", "person"),
+            ("person=0.5,", ""),
+            (",person=0.5", ""),
+            ("person=0.5,,chair=1", ""),
+            ("=0.5", "=0.5"),
+            ("person=", "person="),
+            ("person=abc", "person=abc"),
+            ("person=+0.5", "person=+0.5"),
+            ("person=-0.5", "person=-0.5"),
+            ("person=5e-1", "person=5e-1"),
+            ("person=0.5m", "person=0.5m"),
+            ("person=0.5=1", "person=0.5=1"),
+            ("a=b=0.5", "a=b=0.5"),
+            ("person=0.5\u{a0}", "person=0.5\u{a0}"),
+            ("person=0.5\n", "person=0.5\n"),
+            ("\u{a0}", "\u{a0}"),
+            ("none\u{feff}", "none\u{feff}"),
+            ("person=0.0999999999999999", "person=0.0999999999999999"),
+            ("person=.5", "person=.5"),
+            ("person=1.", "person=1."),
+            ("person=nan", "person=nan"),
+            ("person=inf", "person=inf"),
+            ("chair=0.6, person=9", "person=9"),
+            ("none,person=0.5", "none"),
+        ];
+        for (text, entry) in cases {
+            let args = args_from(&["--class-radius", text]);
+            let error = args.validate_pipeline().expect_err(text);
+            assert!(
+                error.contains("CLASS_RADIUS") && error.contains(&format!("{entry:?}")),
+                "{text:?}: {error}"
+            );
+        }
+    }
+
+    #[test]
+    fn class_radius_default_and_off() {
+        for argv in [&[][..], &["--class-radius", ""]] {
+            let args = args_from(argv);
+            assert!(args.validate_pipeline().is_ok());
+            assert_eq!(radii(&args.class_radius), pairs(&[("person", 0.5)]));
+        }
+        let args = args_from(&["--class-radius", "none"]);
+        assert!(args.validate_pipeline().is_ok());
+        assert!(radii(&args.class_radius).is_empty());
     }
 
     #[test]

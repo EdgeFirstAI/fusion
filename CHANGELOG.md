@@ -12,10 +12,21 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - `fusion/lidar` carries each source point's reflectivity in a `reflect` field (`UINT8`) after the existing fields, whose offsets and types are unchanged. The field is at offset 20 with a point step of 21 bytes, or at offset 16 with a point step of 17 bytes when a fusion model is configured. It is 0 for every point when the source cloud has no `UINT8` `reflect` field. `fusion/radar` is unchanged.
 - The point-cloud statistics lines count the scans `received`, `skipped`, `published` and `failed`, and summarise the `work` time per scan without the wait for `model/output`.
 - Every delay in the statistics lines has a 95th percentile, `p95`, between `p50` and `max`.
+- `CLASS_RADIUS` (`--class-radius`) sets a radius in metres per class, as comma-separated `label=metres`. The default is `person=0.5`, and `none` turns it off. A malformed entry, a repeated label or a radius outside 0.1 to 3.0 m stops the service at startup.
+- Fusion subscribes to `tf` for the `base_link` to `base_footprint` transform when LiDAR fusion is enabled and a class has a radius.
+- The `fusion/lidar` statistics line summarises the `radius` time, spent labelling the detections of classes with a radius.
 
 ### Changed
 
+- With the default settings, `person` labels on `fusion/lidar` cover different points: only those within 0.5 m of the person's centre, and no longer the background in the detection. `CLASS_RADIUS="none"` restores the earlier labels.
+- On `fusion/lidar`, a detection box or per-box mask of a class with a radius labels the points within that radius of the object's centre instead of every point or cluster it covers. With a recent floor transform, floor points are left out and points next to the detected ones that no detection labelled are included.
+- On `fusion/lidar`, a point or cluster covered by detections of a class with a radius and of another class takes the other class, unless the point is within the radius and in the first detection's own box or mask.
+- Full-frame segmentation masks, `fusion/radar`, `fusion/boxes3d` and `fusion/occupancy` are not affected by `CLASS_RADIUS`.
 - Each Zenoh link queues up to 16 batches for `fusion/lidar`, `fusion/radar` and the other output topics instead of 2, so fewer output clouds are dropped when the CPU is busy. Messages are still dropped when the queue stays full.
+
+### Fixed
+
+- Labels received on `model/info` while a point cloud is being labelled are kept instead of dropped.
 
 ## [1.11.0] - 2026-12-13
 
